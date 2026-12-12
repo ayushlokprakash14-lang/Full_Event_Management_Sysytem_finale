@@ -42,6 +42,7 @@ export interface AuthenticatedRequest extends Request {
   user?: UserProfile;
   authMethod?: 'bearer' | 'cookie';
   sessionToken?: string;
+  supabaseAccessToken?: string;
 }
 
 export function hashPassword(password: string): string {
@@ -262,10 +263,12 @@ async function resolveUserFromSupabaseJwt(token: string): Promise<UserProfile | 
   }
 }
 
-async function resolveUserFromToken(token: string): Promise<UserProfile | null> {
+async function resolveUserFromToken(token: string): Promise<{ user: UserProfile; isSupabase: boolean } | null> {
   const local = resolveUserFromLocalSession(token);
-  if (local) return local;
-  return resolveUserFromSupabaseJwt(token);
+  if (local) return { user: local, isSupabase: false };
+  const sb = await resolveUserFromSupabaseJwt(token);
+  if (sb) return { user: sb, isSupabase: true };
+  return null;
 }
 
 function extractAuth(req: Request): { token: string; method: 'bearer' | 'cookie' } | null {
@@ -313,11 +316,14 @@ export function optionalAuth(req: AuthenticatedRequest, _res: Response, next: Ne
     return;
   }
   void resolveUserFromToken(extracted.token)
-    .then((user) => {
-      if (user) {
-        req.user = user;
+    .then((resolved) => {
+      if (resolved) {
+        req.user = resolved.user;
         req.authMethod = extracted.method;
         req.sessionToken = extracted.token;
+        if (resolved.isSupabase) {
+          req.supabaseAccessToken = extracted.token;
+        }
       }
       next();
     })
@@ -337,15 +343,18 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   }
 
   void resolveUserFromToken(extracted.token)
-    .then((user) => {
-      if (!user) {
+    .then((resolved) => {
+      if (!resolved) {
         res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
         return;
       }
 
-      req.user = user;
+      req.user = resolved.user;
       req.authMethod = extracted.method;
       req.sessionToken = extracted.token;
+      if (resolved.isSupabase) {
+        req.supabaseAccessToken = extracted.token;
+      }
       next();
     })
     .catch(() => {

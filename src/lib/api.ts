@@ -35,6 +35,23 @@ export class ApiError extends Error {
   }
 }
 
+const REGISTRATION_SYNC_EVENT = 'justevent:registration-mutated';
+
+export function notifyRegistrationMutated(eventId?: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(REGISTRATION_SYNC_EVENT, { detail: { eventId } }));
+}
+
+export function subscribeRegistrationMutations(listener: (eventId?: string) => void): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  const handler = (ev: Event) => {
+    const custom = ev as CustomEvent<{ eventId?: string }>;
+    listener(custom.detail?.eventId);
+  };
+  window.addEventListener(REGISTRATION_SYNC_EVENT, handler);
+  return () => window.removeEventListener(REGISTRATION_SYNC_EVENT, handler);
+}
+
 export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set('X-Requested-With', 'JustEvent');
@@ -51,6 +68,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
       ...init,
       headers,
       credentials: 'include',
+      cache: 'no-store',
     });
   } catch {
     throw new ApiError(

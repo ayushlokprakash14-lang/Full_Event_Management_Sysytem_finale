@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -8,21 +8,32 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Loader2,
   MapPin,
   QrCode,
+  RotateCcw,
+  Ticket,
   Users,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { ApiError, apiRequest, formatEventDateTime, formatEventFee, getEventPhase } from '../lib/api';
+import {
+  ApiError,
+  apiRequest,
+  formatEventDateTime,
+  formatEventFee,
+  getEventPhase,
+  notifyRegistrationMutated,
+  subscribeRegistrationMutations,
+} from '../lib/api';
 import { EventImage } from '../components/EventImage';
 import { QrPassModal } from '../components/QrPassModal';
 import type { AgendaBookmark, EventItem, RegistrationItem, ScheduleItem } from '../types';
 
 export function EventDetailPage() {
   const { id } = useParams<{ id: string }>();
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const { notify, confirm } = useToast();
   const navigate = useNavigate();
 
@@ -30,12 +41,13 @@ export function EventDetailPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
+  const actionInFlightRef = useRef(false);
   const [showPassModal, setShowPassModal] = useState(false);
   const [bookmarkedIds, setBookmarkedIds] = useState<Set<string>>(new Set());
   const [bookmarkBusyId, setBookmarkBusyId] = useState<string | null>(null);
 
   const loadEvent = useCallback(async () => {
-    if (!id) return;
+    if (!id || authLoading) return;
     try {
       setError(null);
       const data = await apiRequest<{ event: EventItem }>(`/api/events/public/${id}`);
@@ -47,17 +59,30 @@ export function EventDetailPage() {
         } catch {
           // Ignore silently if agenda fetch fails
         }
+      } else {
+        setBookmarkedIds(new Set());
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to load event details.');
     } finally {
       setLoading(false);
     }
-  }, [id, user?.role]);
+  }, [id, authLoading, user?.id, user?.role]);
+
+  // Wait for auth hydration so myRegistration is always loaded with the user's token on page refresh
+  useEffect(() => {
+    if (!authLoading) {
+      void loadEvent();
+    }
+  }, [authLoading, loadEvent]);
 
   useEffect(() => {
-    void loadEvent();
-  }, [loadEvent]);
+    return subscribeRegistrationMutations((mutatedEventId) => {
+      if (!mutatedEventId || mutatedEventId === id) {
+        void loadEvent();
+      }
+    });
+  }, [id, loadEvent]);
 
   const handleToggleBookmark = async (item: ScheduleItem) => {
     if (!item.id) return;
@@ -116,19 +141,25 @@ export function EventDetailPage() {
   };
 
   const handleRegister = async () => {
-    if (!event) return;
+    if (!event || actionInFlightRef.current) return;
     if (!user) {
       navigate(`/auth?mode=register`);
       return;
     }
+
+    actionInFlightRef.current = true;
     setActionLoading(true);
     try {
       const res = await apiRequest<{ registration: RegistrationItem }>(`/api/events/${event.id}/register`, {
         method: 'POST',
       });
+      if (!res?.registration?.id) {
+        throw new ApiError('Registration could not be verified by the database. Please retry.', 500);
+      }
       await loadEvent();
+      notifyRegistrationMutated(event.id);
       if (res.registration.status === 'confirmed') {
-        notify('success', 'Registration confirmed', 'Your digital QR entry pass is ready.');
+        notify('success', 'Registration confirmed', 'Your digital QR entry pass is saved to your account.');
         setShowPassModal(true);
       } else {
         notify(
@@ -138,14 +169,20 @@ export function EventDetailPage() {
         );
       }
     } catch (err) {
-      notify('error', 'Registration failed', err instanceof ApiError ? err.message : 'Could not complete registration.');
+      if (err instanceof ApiError && err.status === 409) {
+        await loadEvent();
+        notify('info', 'Already registered', err.message);
+      } else {
+        notify('error', 'Registration failed', err instanceof ApiError ? err.message : 'Could not complete registration.');
+      }
     } finally {
+      actionInFlightRef.current = false;
       setActionLoading(false);
     }
   };
 
   const handleCancelRegistration = async () => {
-    if (!event?.myRegistration) return;
+    if (!event?.myRegistration || actionInFlightRef.current) return;
     const confirmed = await confirm({
       title: 'Cancel your registration?',
       description:
@@ -157,21 +194,24 @@ export function EventDetailPage() {
     });
     if (!confirmed) return;
 
+    actionInFlightRef.current = true;
     setActionLoading(true);
     try {
       await apiRequest(`/api/registrations/${event.myRegistration.id}/cancel`, { method: 'POST' });
       await loadEvent();
+      notifyRegistrationMutated(event.id);
       notify('info', 'Registration cancelled', 'Your spot has been released.');
     } catch (err) {
       notify('error', 'Cancellation failed', err instanceof ApiError ? err.message : 'Could not cancel registration.');
     } finally {
+      actionInFlightRef.current = false;
       setActionLoading(false);
     }
   };
 
   const backHref = user ? (user.role === 'organiser' ? '/organiser' : '/participant') : '/';
 
-  if (loading) {
+  if (loading || authLoading) {
     return (
       <div className="min-h-screen bg-[#070B14] text-slate-100 p-8">
         <div className="max-w-5xl mx-auto space-y-6 animate-pulse">
@@ -421,7 +461,7 @@ export function EventDetailPage() {
                   <p className="text-xs text-slate-400 mt-1.5 tabular-nums">
                     {event.availableSeats > 0
                       ? `${event.availableSeats} confirmed seat${event.availableSeats === 1 ? '' : 's'} remaining`
-                      : `At capacity · ${event.waitlistCount} on waitlist`}
+                      : `Event Full · ${event.waitlistCount} on waitlist`}
                   </p>
                 </div>
               </div>
@@ -432,7 +472,7 @@ export function EventDetailPage() {
                 <>
                   <div className="flex items-center gap-2 text-sm font-medium text-emerald-400">
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    <span>{myReg.checkedIn ? 'Checked In' : 'Seat Confirmed'}</span>
+                    <span>{myReg.checkedIn ? 'Checked In' : 'Registered'}</span>
                     <span className="text-slate-500">·</span>
                     <span className="font-mono text-xs text-slate-300 tabular-nums">{myReg.registrationCode}</span>
                   </div>
@@ -442,16 +482,26 @@ export function EventDetailPage() {
                     className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors"
                   >
                     <QrCode className="w-4 h-4" />
-                    View Digital QR Pass
+                    View Ticket &amp; QR Pass
                   </button>
+                  {user?.role === 'participant' && (
+                    <Link
+                      to="/participant?tab=registrations"
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-slate-300 hover:text-white border border-slate-800 hover:border-slate-700 rounded-lg transition-colors"
+                    >
+                      <Ticket className="w-3.5 h-3.5" />
+                      Open My Registrations
+                    </Link>
+                  )}
                   {!myReg.checkedIn && event.status !== 'completed' && (
                     <button
                       type="button"
                       disabled={actionLoading}
-                      onClick={handleCancelRegistration}
-                      className="w-full px-4 py-2 text-xs font-medium text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/40 rounded-lg transition-colors"
+                      onClick={() => void handleCancelRegistration()}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/40 disabled:opacity-60 rounded-lg transition-colors"
                     >
-                      Cancel Registration
+                      {actionLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {actionLoading ? 'Cancelling...' : 'Cancel Registration'}
                     </button>
                   )}
                 </>
@@ -464,13 +514,23 @@ export function EventDetailPage() {
                   <p className="text-xs text-slate-400 leading-relaxed">
                     If a confirmed participant cancels, you will be automatically promoted and notified with your QR pass.
                   </p>
+                  {user?.role === 'participant' && (
+                    <Link
+                      to="/participant?tab=registrations"
+                      className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium text-amber-200 border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 rounded-lg transition-colors"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      View Waitlist Status
+                    </Link>
+                  )}
                   <button
                     type="button"
                     disabled={actionLoading}
-                    onClick={handleCancelRegistration}
-                    className="w-full px-4 py-2 text-xs font-medium text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/40 rounded-lg transition-colors"
+                    onClick={() => void handleCancelRegistration()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/40 disabled:opacity-60 rounded-lg transition-colors"
                   >
-                    Leave Waitlist
+                    {actionLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {actionLoading ? 'Updating...' : 'Leave Waitlist'}
                   </button>
                 </>
               ) : !isPublished ? (
@@ -483,20 +543,41 @@ export function EventDetailPage() {
                   <XCircle className="w-4 h-4 shrink-0" />
                   <span>Registration deadline has passed.</span>
                 </div>
+              ) : myReg && myReg.status === 'cancelled' ? (
+                <>
+                  <div className="flex items-center gap-2 text-xs font-medium text-slate-400">
+                    <XCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Previous registration cancelled</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={actionLoading}
+                    onClick={() => void handleRegister()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 rounded-lg transition-colors"
+                  >
+                    {actionLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
+                    {actionLoading
+                      ? 'Registering...'
+                      : event.availableSeats > 0
+                        ? 'Register Again'
+                        : 'Rejoin Waitlist'}
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
                   disabled={actionLoading}
-                  onClick={handleRegister}
-                  className="w-full px-4 py-3 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 rounded-lg transition-colors"
+                  onClick={() => void handleRegister()}
+                  className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 rounded-lg transition-colors"
                 >
+                  {actionLoading && <Loader2 className="w-4 h-4 animate-spin" />}
                   {actionLoading
-                    ? 'Processing...'
+                    ? 'Registering...'
                     : !user
                       ? 'Sign Up to Register'
                       : event.availableSeats > 0
-                        ? 'Register & Get QR Pass'
-                        : 'Join Automated Waitlist'}
+                        ? 'Register Now'
+                        : 'Event Full · Join Waitlist'}
                 </button>
               )}
             </div>
