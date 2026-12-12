@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   clearSessionCookie,
   createSession,
+  getServerSupabaseConfig,
   hashPassword,
   optionalAuth,
   requireAuth,
@@ -48,6 +49,115 @@ seedComprehensiveDemoData();
 
 const app = express();
 app.set('trust proxy', 1);
+
+// ============================================================================
+// Same-Origin Supabase Reverse Proxy (bypasses ISP/DNS blocks on *.supabase.co)
+// Strictly proxies only /auth/v1/* and /rest/v1/* to the configured server env URL.
+// ============================================================================
+app.all('/api/supabase/*', express.raw({ type: '*/*', limit: '2mb' }), async (req, res) => {
+  const sbConfig = getServerSupabaseConfig();
+  if (!sbConfig) {
+    res.status(501).json({
+      error: 'Supabase server proxy is not configured.',
+      code: 'PROXY_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  const rawSubpath = req.path.replace(/^\/api\/supabase\/?/, '');
+  const isAllowedPrefix = rawSubpath.startsWith('auth/v1/') || rawSubpath.startsWith('rest/v1/');
+  if (
+    !isAllowedPrefix ||
+    rawSubpath.includes('..') ||
+    rawSubpath.includes('\\') ||
+    rawSubpath.includes('@') ||
+    rawSubpath.includes('//')
+  ) {
+    res.status(403).json({ error: 'Disallowed Supabase proxy path.', code: 'FORBIDDEN_PROXY_PATH' });
+    return;
+  }
+
+  const queryIndex = req.originalUrl.indexOf('?');
+  const queryString = queryIndex !== -1 ? req.originalUrl.slice(queryIndex) : '';
+  const targetUrl = new URL(`/${rawSubpath}${queryString}`, sbConfig.url);
+  if (targetUrl.origin !== sbConfig.url) {
+    res.status(403).json({ error: 'Invalid proxy target origin.', code: 'FORBIDDEN_PROXY_PATH' });
+    return;
+  }
+
+  const forwardHeaders = new Headers();
+  const allowedIncomingHeaders = [
+    'accept',
+    'accept-profile',
+    'apikey',
+    'authorization',
+    'content-profile',
+    'content-type',
+    'prefer',
+    'range',
+    'x-client-info',
+    'x-supabase-api-version',
+  ];
+  for (const name of allowedIncomingHeaders) {
+    const val = req.headers[name];
+    if (typeof val === 'string' && val) {
+      forwardHeaders.set(name, val);
+    } else if (Array.isArray(val) && val.length > 0) {
+      forwardHeaders.set(name, val.join(', '));
+    }
+  }
+  if (!forwardHeaders.has('apikey')) {
+    forwardHeaders.set('apikey', sbConfig.anonKey);
+  }
+
+  const method = req.method.toUpperCase();
+  const hasBody = method !== 'GET' && method !== 'HEAD';
+  let bodyPayload: Uint8Array<ArrayBuffer> | string | undefined;
+  if (hasBody && req.body !== undefined && req.body !== null) {
+    if (Buffer.isBuffer(req.body)) {
+      if (req.body.length > 0) {
+        const bytes = new Uint8Array(new ArrayBuffer(req.body.length));
+        bytes.set(req.body);
+        bodyPayload = bytes;
+      }
+    } else if (typeof req.body === 'string') {
+      if (req.body.length > 0) bodyPayload = req.body;
+    } else if (typeof req.body === 'object' && Object.keys(req.body as Record<string, unknown>).length > 0) {
+      bodyPayload = JSON.stringify(req.body);
+      if (!forwardHeaders.has('content-type')) {
+        forwardHeaders.set('content-type', 'application/json');
+      }
+    }
+  }
+
+  try {
+    const upstream = await fetch(targetUrl.toString(), {
+      method,
+      headers: forwardHeaders,
+      body: bodyPayload,
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const responseBuffer = Buffer.from(await upstream.arrayBuffer());
+    const contentType = upstream.headers.get('content-type');
+    if (contentType) {
+      res.setHeader('Content-Type', contentType);
+    }
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) {
+      res.setHeader('Content-Range', contentRange);
+    }
+    res.status(upstream.status).send(responseBuffer);
+  } catch (err) {
+    console.error('Supabase proxy upstream error:', err);
+    res.status(502).json({
+      error:
+        'Unable to reach the configured Supabase project. Verify in Supabase Dashboard that your project is active (not paused) and VITE_SUPABASE_URL is correct.',
+      code: 'SUPABASE_UNREACHABLE',
+    });
+  }
+});
+
 app.use(express.json({ limit: '1mb' }));
 
 // ============================================================================

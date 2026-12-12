@@ -1,6 +1,12 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { ApiError, apiRequest, isValidEmailFormat, normalizeEmail, setMemoryToken } from '../lib/api';
-import { hasPartialSupabaseConfig, isSupabaseConfigured, mapSupabaseAuthError, supabase } from '../lib/supabase';
+import {
+  hasPartialSupabaseConfig,
+  isSupabaseConfigured,
+  mapSupabaseAuthError,
+  supabase,
+  supabaseConfigError,
+} from '../lib/supabase';
 import type { UserProfile, UserRole } from '../types';
 
 export interface RegisterResult {
@@ -49,35 +55,39 @@ async function resolveSupabaseProfile(authUser: {
       : null;
 
   if (supabase) {
-    const { data: existing } = await supabase
-      .from('profiles')
-      .select('id, email, full_name, role, organization, created_at')
-      .eq('id', authUser.id)
-      .maybeSingle();
+    try {
+      const { data: existing } = await supabase
+        .from('profiles')
+        .select('id, email, full_name, role, organization, created_at')
+        .eq('id', authUser.id)
+        .maybeSingle();
 
-    if (existing) {
-      return {
-        id: existing.id,
-        email: existing.email,
-        fullName: existing.full_name,
-        role: existing.role === 'organiser' ? 'organiser' : 'participant',
-        organization: existing.organization ?? null,
-        emailConfirmed: Boolean(authUser.email_confirmed_at),
-        createdAt: existing.created_at,
-      };
+      if (existing) {
+        return {
+          id: existing.id,
+          email: existing.email,
+          fullName: existing.full_name,
+          role: existing.role === 'organiser' ? 'organiser' : 'participant',
+          organization: existing.organization ?? null,
+          emailConfirmed: Boolean(authUser.email_confirmed_at),
+          createdAt: existing.created_at,
+        };
+      }
+
+      // Fallback profile creation if DB trigger has not run yet (enforced by RLS: auth.uid() = id)
+      await supabase.from('profiles').upsert(
+        {
+          id: authUser.id,
+          email,
+          full_name: metaName,
+          role: metaRole,
+          organization: metaOrg,
+        },
+        { onConflict: 'id' },
+      );
+    } catch {
+      // Fall back to authenticated user metadata if profile query is temporarily unavailable
     }
-
-    // Fallback profile creation if DB trigger has not run yet (enforced by RLS: auth.uid() = id)
-    await supabase.from('profiles').upsert(
-      {
-        id: authUser.id,
-        email,
-        full_name: metaName,
-        role: metaRole,
-        organization: metaOrg,
-      },
-      { onConflict: 'id' },
-    );
   }
 
   return {
@@ -150,7 +160,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(async (rawEmail: string, password: string): Promise<UserProfile> => {
     if (hasPartialSupabaseConfig) {
       throw new ApiError(
-        'Supabase configuration error: both VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY must be set correctly.',
+        supabaseConfigError ||
+          'Supabase configuration error: both VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY must be set correctly.',
         500,
         null,
         'CONFIG_ERROR',
@@ -166,7 +177,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (isSupabaseConfigured && supabase) {
-      const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+      let data: Awaited<ReturnType<typeof supabase.auth.signInWithPassword>>['data'];
+      let error: Awaited<ReturnType<typeof supabase.auth.signInWithPassword>>['error'];
+      try {
+        const res = await supabase.auth.signInWithPassword({ email, password });
+        data = res.data;
+        error = res.error;
+      } catch (thrown) {
+        const mapped = mapSupabaseAuthError(thrown);
+        throw new ApiError(mapped.message, 502, thrown, mapped.code);
+      }
       if (error || !data.user || !data.session) {
         const mapped = mapSupabaseAuthError(error || 'Incorrect email or password.');
         throw new ApiError(mapped.message, 401, error, mapped.code);
@@ -196,7 +216,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }): Promise<RegisterResult> => {
       if (hasPartialSupabaseConfig) {
         throw new ApiError(
-          'Supabase configuration error: both VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY must be set correctly.',
+          supabaseConfigError ||
+            'Supabase configuration error: both VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY must be set correctly.',
           500,
           null,
           'CONFIG_ERROR',
@@ -217,18 +238,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (isSupabaseConfigured && supabase) {
         const emailRedirectTo = `${window.location.origin}/auth/callback`;
-        const { data, error } = await supabase.auth.signUp({
-          email,
-          password: payload.password,
-          options: {
-            emailRedirectTo,
-            data: {
-              full_name: fullName,
-              role: payload.role,
-              organization: payload.role === 'organiser' ? payload.organization?.trim() || null : null,
+        let data: Awaited<ReturnType<typeof supabase.auth.signUp>>['data'];
+        let error: Awaited<ReturnType<typeof supabase.auth.signUp>>['error'];
+        try {
+          const res = await supabase.auth.signUp({
+            email,
+            password: payload.password,
+            options: {
+              emailRedirectTo,
+              data: {
+                full_name: fullName,
+                role: payload.role,
+                organization: payload.role === 'organiser' ? payload.organization?.trim() || null : null,
+              },
             },
-          },
-        });
+          });
+          data = res.data;
+          error = res.error;
+        } catch (thrown) {
+          const mapped = mapSupabaseAuthError(thrown);
+          throw new ApiError(mapped.message, 502, thrown, mapped.code);
+        }
 
         if (error) {
           const mapped = mapSupabaseAuthError(error);
@@ -305,12 +335,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (isSupabaseConfigured && supabase) {
-      const { error } = await supabase.auth.resetPasswordForEmail(email, {
-        redirectTo: `${window.location.origin}/auth/callback?type=recovery`,
-      });
-      if (error) {
-        const mapped = mapSupabaseAuthError(error);
-        throw new ApiError(mapped.message, 400, error, mapped.code);
+      try {
+        const { error } = await supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: `${window.location.origin}/auth/callback?type=recovery`,
+        });
+        if (error) {
+          const mapped = mapSupabaseAuthError(error);
+          throw new ApiError(mapped.message, 400, error, mapped.code);
+        }
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+        const mapped = mapSupabaseAuthError(err);
+        throw new ApiError(mapped.message, 502, err, mapped.code);
       }
       return 'Password recovery email sent. Open the link in your inbox to choose a new password.';
     }
@@ -328,10 +364,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (isSupabaseConfigured && supabase) {
-      const { error } = await supabase.auth.updateUser({ password: newPassword });
-      if (error) {
-        const mapped = mapSupabaseAuthError(error);
-        throw new ApiError(mapped.message, 400, error, mapped.code);
+      try {
+        const { error } = await supabase.auth.updateUser({ password: newPassword });
+        if (error) {
+          const mapped = mapSupabaseAuthError(error);
+          throw new ApiError(mapped.message, 400, error, mapped.code);
+        }
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+        const mapped = mapSupabaseAuthError(err);
+        throw new ApiError(mapped.message, 502, err, mapped.code);
       }
       return 'Password reset successful. You can now sign in with your new password.';
     }
@@ -349,14 +391,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       throw new ApiError('Invalid email format. Please enter a valid email address.', 400, null, 'INVALID_EMAIL_FORMAT');
     }
     if (isSupabaseConfigured && supabase) {
-      const { error } = await supabase.auth.resend({
-        type: 'signup',
-        email,
-        options: { emailRedirectTo: `${window.location.origin}/auth/callback` },
-      });
-      if (error) {
-        const mapped = mapSupabaseAuthError(error);
-        throw new ApiError(mapped.message, 400, error, mapped.code);
+      try {
+        const { error } = await supabase.auth.resend({
+          type: 'signup',
+          email,
+          options: { emailRedirectTo: `${window.location.origin}/auth/callback` },
+        });
+        if (error) {
+          const mapped = mapSupabaseAuthError(error);
+          throw new ApiError(mapped.message, 400, error, mapped.code);
+        }
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+        const mapped = mapSupabaseAuthError(err);
+        throw new ApiError(mapped.message, 502, err, mapped.code);
       }
       return 'Confirmation email resent. Please check your inbox and spam folder.';
     }

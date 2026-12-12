@@ -6,6 +6,38 @@ import type { UserProfile, UserRole } from '../types.ts';
 const SESSION_COOKIE_NAME = 'je_session';
 const SESSION_TTL_DAYS = 7;
 
+// Short-lived in-memory cache for verified Supabase access tokens
+const supabaseTokenCache = new Map<string, { user: UserProfile; expiresAt: number }>();
+const SUPABASE_TOKEN_CACHE_TTL_MS = 60_000;
+
+export function cleanServerEnv(value: string | undefined): string {
+  if (!value) return '';
+  let cleaned = value.trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+export function getServerSupabaseConfig(): { url: string; anonKey: string } | null {
+  const rawUrl = cleanServerEnv(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL).replace(/\/+$/, '');
+  const anonKey = cleanServerEnv(process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY);
+  if (!rawUrl || !anonKey) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.hostname === 'supabase.com' || parsed.hostname === 'app.supabase.com' || parsed.pathname.includes('/dashboard')) {
+      return null;
+    }
+    return { url: parsed.origin, anonKey };
+  } catch {
+    return null;
+  }
+}
+
 export interface AuthenticatedRequest extends Request {
   user?: UserProfile;
   authMethod?: 'bearer' | 'cookie';
@@ -19,7 +51,7 @@ export function hashPassword(password: string): string {
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
-  if (!storedHash || storedHash === '!locked' || !storedHash.includes(':')) {
+  if (!storedHash || storedHash === '!locked' || storedHash === '!supabase' || !storedHash.includes(':')) {
     return false;
   }
   const [salt, keyHex] = storedHash.split(':');
@@ -51,6 +83,7 @@ export function createSession(userId: string): { token: string; expiresAt: strin
 export function revokeSession(token: string): void {
   const tokenHash = hashToken(token);
   db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  supabaseTokenCache.delete(tokenHash);
 }
 
 export function setSessionCookie(res: Response, token: string): void {
@@ -82,7 +115,7 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return result;
 }
 
-function resolveUserFromToken(token: string): UserProfile | null {
+function resolveUserFromLocalSession(token: string): UserProfile | null {
   const tokenHash = hashToken(token);
   const row = db
     .prepare(
@@ -117,6 +150,122 @@ function resolveUserFromToken(token: string): UserProfile | null {
     organization: row.organization,
     createdAt: row.created_at,
   };
+}
+
+async function resolveUserFromSupabaseJwt(token: string): Promise<UserProfile | null> {
+  // Supabase access tokens are JWTs (header.payload.signature)
+  if (token.split('.').length !== 3) return null;
+
+  const cfg = getServerSupabaseConfig();
+  if (!cfg) return null;
+
+  const cacheKey = hashToken(token);
+  const cached = supabaseTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.user;
+  }
+
+  try {
+    const response = await fetch(`${cfg.url}/auth/v1/user`, {
+      method: 'GET',
+      headers: {
+        apikey: cfg.anonKey,
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!response.ok) return null;
+    const sbUser = (await response.json()) as {
+      id?: string;
+      email?: string;
+      created_at?: string;
+      email_confirmed_at?: string | null;
+      user_metadata?: Record<string, unknown>;
+    };
+
+    if (!sbUser?.id || !sbUser?.email) return null;
+
+    const email = sbUser.email.trim().toLowerCase();
+    const fullName =
+      typeof sbUser.user_metadata?.full_name === 'string' && sbUser.user_metadata.full_name.trim()
+        ? sbUser.user_metadata.full_name.trim()
+        : email.split('@')[0] || 'JustEvent Member';
+    const role: UserRole = sbUser.user_metadata?.role === 'organiser' ? 'organiser' : 'participant';
+    const organization =
+      role === 'organiser' && typeof sbUser.user_metadata?.organization === 'string'
+        ? sbUser.user_metadata.organization.trim() || null
+        : null;
+
+    // Ensure a matching local profile row exists so event/registration foreign keys work seamlessly
+    const existingById = db
+      .prepare('SELECT id, email, full_name, role, organization, created_at FROM profiles WHERE id = ?')
+      .get(sbUser.id) as
+      | { id: string; email: string; full_name: string; role: UserRole; organization: string | null; created_at: string }
+      | undefined;
+
+    let profile: UserProfile;
+    if (existingById) {
+      profile = {
+        id: existingById.id,
+        email: existingById.email,
+        fullName: existingById.full_name,
+        role: existingById.role,
+        organization: existingById.organization,
+        emailConfirmed: Boolean(sbUser.email_confirmed_at),
+        createdAt: existingById.created_at,
+      };
+    } else {
+      const existingByEmail = db
+        .prepare('SELECT id, email, full_name, role, organization, created_at FROM profiles WHERE lower(email) = ?')
+        .get(email) as
+        | { id: string; email: string; full_name: string; role: UserRole; organization: string | null; created_at: string }
+        | undefined;
+
+      if (existingByEmail) {
+        profile = {
+          id: existingByEmail.id,
+          email: existingByEmail.email,
+          fullName: existingByEmail.full_name,
+          role: existingByEmail.role,
+          organization: existingByEmail.organization,
+          emailConfirmed: Boolean(sbUser.email_confirmed_at),
+          createdAt: existingByEmail.created_at,
+        };
+      } else {
+        const createdAt = sbUser.created_at || new Date().toISOString();
+        db.prepare(
+          `INSERT INTO profiles (id, email, password_hash, full_name, role, organization, is_demo, email_confirmed, created_at)
+           VALUES (?, ?, '!supabase', ?, ?, ?, 0, 1, ?)`,
+        ).run(sbUser.id, email, fullName, role, organization, createdAt);
+
+        profile = {
+          id: sbUser.id,
+          email,
+          fullName,
+          role,
+          organization,
+          emailConfirmed: Boolean(sbUser.email_confirmed_at),
+          createdAt,
+        };
+      }
+    }
+
+    supabaseTokenCache.set(cacheKey, {
+      user: profile,
+      expiresAt: Date.now() + SUPABASE_TOKEN_CACHE_TTL_MS,
+    });
+    return profile;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveUserFromToken(token: string): Promise<UserProfile | null> {
+  const local = resolveUserFromLocalSession(token);
+  if (local) return local;
+  return resolveUserFromSupabaseJwt(token);
 }
 
 function extractAuth(req: Request): { token: string; method: 'bearer' | 'cookie' } | null {
@@ -159,15 +308,20 @@ function verifyCsrfForCookieMutation(req: Request): boolean {
 
 export function optionalAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
   const extracted = extractAuth(req);
-  if (extracted) {
-    const user = resolveUserFromToken(extracted.token);
-    if (user) {
-      req.user = user;
-      req.authMethod = extracted.method;
-      req.sessionToken = extracted.token;
-    }
+  if (!extracted) {
+    next();
+    return;
   }
-  next();
+  void resolveUserFromToken(extracted.token)
+    .then((user) => {
+      if (user) {
+        req.user = user;
+        req.authMethod = extracted.method;
+        req.sessionToken = extracted.token;
+      }
+      next();
+    })
+    .catch(() => next());
 }
 
 export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -182,16 +336,21 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     return;
   }
 
-  const user = resolveUserFromToken(extracted.token);
-  if (!user) {
-    res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
-    return;
-  }
+  void resolveUserFromToken(extracted.token)
+    .then((user) => {
+      if (!user) {
+        res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+        return;
+      }
 
-  req.user = user;
-  req.authMethod = extracted.method;
-  req.sessionToken = extracted.token;
-  next();
+      req.user = user;
+      req.authMethod = extracted.method;
+      req.sessionToken = extracted.token;
+      next();
+    })
+    .catch(() => {
+      res.status(401).json({ error: 'Unable to verify your session. Please sign in again.' });
+    });
 }
 
 export function requireRole(role: UserRole) {
