@@ -130,13 +130,27 @@ app.all('/api/supabase/*', express.raw({ type: '*/*', limit: '2mb' }), async (re
     }
   }
 
-  try {
-    const upstream = await fetch(targetUrl.toString(), {
+  const doUpstreamFetch = async (): Promise<globalThis.Response> =>
+    fetch(targetUrl.toString(), {
       method,
       headers: forwardHeaders,
       body: bodyPayload,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(12000),
     });
+
+  try {
+    let upstream: globalThis.Response;
+    try {
+      upstream = await doUpstreamFetch();
+    } catch (firstErr) {
+      // Single retry for transient socket/TLS/timeout errors
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        upstream = await doUpstreamFetch();
+      } catch {
+        throw firstErr;
+      }
+    }
 
     const responseBuffer = Buffer.from(await upstream.arrayBuffer());
     const contentType = upstream.headers.get('content-type');
@@ -149,11 +163,15 @@ app.all('/api/supabase/*', express.raw({ type: '*/*', limit: '2mb' }), async (re
     }
     res.status(upstream.status).send(responseBuffer);
   } catch (err) {
-    console.error('Supabase proxy upstream error:', err);
+    const errObj = err as { message?: string; name?: string; cause?: { code?: string; message?: string } };
+    const causeCode = errObj?.cause?.code || errObj?.name || 'FETCH_ERROR';
+    const causeDetail = errObj?.cause?.message || errObj?.message || 'Upstream connection failed';
+    console.error('Supabase proxy upstream error:', { host: targetUrl.host, causeCode, causeDetail });
     res.status(502).json({
-      error:
-        'Unable to reach the configured Supabase project. Verify in Supabase Dashboard that your project is active (not paused) and VITE_SUPABASE_URL is correct.',
+      error: `Unable to reach the configured Supabase project (${targetUrl.host} — ${causeCode}). Verify in Supabase Dashboard that the project is active (not paused) and VITE_SUPABASE_URL is correct.`,
       code: 'SUPABASE_UNREACHABLE',
+      host: targetUrl.host,
+      reason: causeCode,
     });
   }
 });

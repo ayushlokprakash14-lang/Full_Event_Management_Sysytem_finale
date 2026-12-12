@@ -117,6 +117,19 @@ function createResilientSupabaseFetch(supabaseOrigin: string): typeof fetch {
             return fetch(input, init);
           }
 
+          // If server proxy got 502 (e.g., regional block on serverless host), try direct fetch once before returning the proxy's diagnostic 502
+          if (proxyRes.status === 502) {
+            try {
+              const directRes = await fetch(input, {
+                ...init,
+                signal: init?.signal ?? AbortSignal.timeout(8000),
+              });
+              return directRes;
+            } catch {
+              return proxyRes;
+            }
+          }
+
           return proxyRes;
         } catch {
           // If same-origin proxy request itself fails, try direct Supabase URL before failing
@@ -165,11 +178,13 @@ export function mapSupabaseAuthError(err: unknown): MappedAuthError {
   const raw =
     err && typeof err === 'object' && 'message' in err && typeof (err as { message: unknown }).message === 'string'
       ? (err as { message: string }).message
-      : err && typeof err === 'object' && 'error' in err && typeof (err as { error: unknown }).error === 'string'
-        ? (err as { error: string }).error
-        : typeof err === 'string'
-          ? err
-          : '';
+      : err && typeof err === 'object' && 'msg' in err && typeof (err as { msg: unknown }).msg === 'string'
+        ? (err as { msg: string }).msg
+        : err && typeof err === 'object' && 'error' in err && typeof (err as { error: unknown }).error === 'string'
+          ? (err as { error: string }).error
+          : typeof err === 'string'
+            ? err
+            : '';
 
   const lower = raw.toLowerCase();
 
@@ -181,6 +196,7 @@ export function mapSupabaseAuthError(err: unknown): MappedAuthError {
     return {
       code: 'CONFIG_ERROR',
       message:
+        raw ||
         'Unable to reach the configured Supabase project. Verify in Supabase Dashboard that the project is active (not paused) and VITE_SUPABASE_URL is correct.',
     };
   }
