@@ -2,7 +2,6 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createServer as createViteServer } from 'vite';
 import {
   clearSessionCookie,
   createSession,
@@ -1933,6 +1932,14 @@ app.get('/api/organiser/events/:id/analytics', requireAuth, requireRole('organis
 // Personalised Agenda, Lost & Found, Budget Tracker, Certificate Verification/Issuance)
 registerExpansionRoutes(app);
 
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, status: 'healthy' });
+});
+
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
 // ============================================================================
 // Vite Dev Middleware / Production Static Hosting on Port 3000
 // ============================================================================
@@ -1941,6 +1948,7 @@ async function startServer() {
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'));
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1960,4 +1968,9 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  void startServer();
+}
+
+export { app };
+export default app;
