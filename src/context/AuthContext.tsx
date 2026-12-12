@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import { ApiError, apiRequest, isValidEmailFormat, normalizeEmail, setMemoryToken } from '../lib/api';
 import {
   hasPartialSupabaseConfig,
+  isProductionRuntime,
   isSupabaseConfigured,
   mapSupabaseAuthError,
   supabase,
@@ -104,7 +105,7 @@ async function resolveSupabaseProfile(authUser: {
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
-  const authProvider = isSupabaseConfigured ? 'supabase' : 'express';
+  const authProvider = isSupabaseConfigured || isProductionRuntime ? 'supabase' : 'express';
 
   const refreshUser = useCallback(async () => {
     try {
@@ -118,6 +119,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setMemoryToken(null);
           setUser(null);
         }
+        return;
+      }
+
+      if (isProductionRuntime) {
+        setMemoryToken(null);
+        setUser(null);
         return;
       }
 

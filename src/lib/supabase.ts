@@ -1,5 +1,12 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
+export type SupabaseKeyFormat =
+  | 'jwt_anon'
+  | 'publishable'
+  | 'secret_rejected'
+  | 'invalid_format'
+  | 'missing';
+
 function cleanEnvValue(value: string | undefined): string {
   if (!value) return '';
   let cleaned = value.trim();
@@ -12,14 +19,37 @@ function cleanEnvValue(value: string | undefined): string {
   return cleaned;
 }
 
-export function validateSupabaseUrl(value: string): { valid: boolean; normalized: string; error?: string } {
+function decodeJwtPayloadRole(token: string): string | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const decoded =
+      typeof atob === 'function'
+        ? atob(padded)
+        : Buffer.from(padded, 'base64').toString('utf8');
+    const parsed = JSON.parse(decoded) as { role?: unknown };
+    return typeof parsed.role === 'string' ? parsed.role : null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateSupabaseUrl(value: string): {
+  valid: boolean;
+  normalized: string;
+  host: string | null;
+  error?: string;
+} {
   const cleaned = cleanEnvValue(value).replace(/\/+$/, '');
-  if (!cleaned) return { valid: false, normalized: '' };
+  if (!cleaned) return { valid: false, normalized: '', host: null };
 
   if (/^postgres(ql)?:\/\//i.test(cleaned)) {
     return {
       valid: false,
       normalized: '',
+      host: null,
       error:
         'VITE_SUPABASE_URL is set to a PostgreSQL connection string instead of the Project API URL (https://<project-ref>.supabase.co).',
     };
@@ -32,6 +62,7 @@ export function validateSupabaseUrl(value: string): { valid: boolean; normalized
     return {
       valid: false,
       normalized: '',
+      host: null,
       error: 'VITE_SUPABASE_URL is not a valid URL. Expected https://<project-ref>.supabase.co.',
     };
   }
@@ -40,37 +71,150 @@ export function validateSupabaseUrl(value: string): { valid: boolean; normalized
     return {
       valid: false,
       normalized: '',
+      host: null,
       error: 'VITE_SUPABASE_URL must start with https:// (e.g. https://<project-ref>.supabase.co).',
     };
   }
 
-  if (parsed.hostname === 'supabase.com' || parsed.hostname === 'app.supabase.com' || parsed.pathname.includes('/dashboard')) {
+  if (
+    parsed.hostname === 'supabase.com' ||
+    parsed.hostname === 'app.supabase.com' ||
+    parsed.pathname.includes('/dashboard')
+  ) {
     return {
       valid: false,
       normalized: '',
+      host: parsed.host,
       error:
         'VITE_SUPABASE_URL is set to the Supabase Dashboard URL instead of your Project API URL. Copy Project URL (https://<project-ref>.supabase.co) from Supabase Settings -> API.',
     };
   }
 
-  return { valid: true, normalized: parsed.origin };
+  return { valid: true, normalized: parsed.origin, host: parsed.host };
 }
 
-const env = (import.meta as { env?: Record<string, string | undefined> }).env ?? {};
-const rawUrlInput = cleanEnvValue(env.VITE_SUPABASE_URL);
-const rawAnonKey = cleanEnvValue(env.VITE_SUPABASE_ANON_KEY);
+export function validateSupabaseAnonKey(value: string): {
+  valid: boolean;
+  format: SupabaseKeyFormat;
+  error?: string;
+} {
+  const cleaned = cleanEnvValue(value);
+  if (!cleaned) {
+    return { valid: false, format: 'missing' };
+  }
+
+  if (/\s/.test(cleaned)) {
+    return {
+      valid: false,
+      format: 'invalid_format',
+      error:
+        'VITE_SUPABASE_ANON_KEY contains whitespace or line breaks. Re-copy the public anon/publishable key from Supabase Settings -> API.',
+    };
+  }
+
+  if (cleaned.startsWith('sb_secret_')) {
+    return {
+      valid: false,
+      format: 'secret_rejected',
+      error:
+        'VITE_SUPABASE_ANON_KEY is set to a Supabase secret key (sb_secret_*). Never use secret keys in frontend code — replace it with your public anon or publishable key.',
+    };
+  }
+
+  if (cleaned.startsWith('sb_publishable_')) {
+    if (cleaned.length < 24) {
+      return {
+        valid: false,
+        format: 'invalid_format',
+        error: 'VITE_SUPABASE_ANON_KEY appears truncated. Re-copy the full publishable key from Supabase Settings -> API.',
+      };
+    }
+    return { valid: true, format: 'publishable' };
+  }
+
+  if (cleaned.startsWith('eyJ') && cleaned.split('.').length === 3) {
+    const role = decodeJwtPayloadRole(cleaned);
+    if (role === 'service_role') {
+      return {
+        valid: false,
+        format: 'secret_rejected',
+        error:
+          'VITE_SUPABASE_ANON_KEY is set to a Supabase service_role JWT. Never expose service_role keys in frontend code — replace it with the public anon key.',
+      };
+    }
+    return { valid: true, format: 'jwt_anon' };
+  }
+
+  return {
+    valid: false,
+    format: 'invalid_format',
+    error:
+      'VITE_SUPABASE_ANON_KEY does not match a valid Supabase public key format (expected eyJ... anon JWT or sb_publishable_... key).',
+  };
+}
+
+// CRITICAL: Always read import.meta.env.VITE_* as direct static expressions so Vite's
+// production bundler statically replaces both variables at build time.
+const rawUrlEnv: string | undefined =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_URL as string | undefined)
+    : undefined;
+
+const rawAnonKeyEnv: string | undefined =
+  typeof import.meta !== 'undefined' && import.meta.env
+    ? (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)
+    : undefined;
+
+const isProductionBuild: boolean =
+  typeof import.meta !== 'undefined' && import.meta.env ? Boolean(import.meta.env.PROD) : false;
+
+const rawUrlInput = cleanEnvValue(rawUrlEnv);
+const rawAnonKey = cleanEnvValue(rawAnonKeyEnv);
+
 const urlCheck = validateSupabaseUrl(rawUrlInput);
+const keyCheck = validateSupabaseAnonKey(rawAnonKey);
 
 export const supabaseConfigError: string | null =
   urlCheck.error ||
+  keyCheck.error ||
   (Boolean(rawUrlInput) && !Boolean(rawAnonKey)
-    ? 'VITE_SUPABASE_ANON_KEY is missing. Set both VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
+    ? 'VITE_SUPABASE_ANON_KEY is missing from the frontend build. Add VITE_SUPABASE_ANON_KEY in Vercel and trigger a fresh deployment.'
     : !Boolean(rawUrlInput) && Boolean(rawAnonKey)
-      ? 'VITE_SUPABASE_URL is missing. Set both VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.'
-      : null);
+      ? 'VITE_SUPABASE_URL is missing from the frontend build. Add VITE_SUPABASE_URL in Vercel and trigger a fresh deployment.'
+      : isProductionBuild && !Boolean(rawUrlInput) && !Boolean(rawAnonKey)
+        ? 'Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY) were not present during the Vite production build. Verify them in Vercel and redeploy with build cache cleared.'
+        : null);
 
 export const hasPartialSupabaseConfig = Boolean(supabaseConfigError);
-export const isSupabaseConfigured = Boolean(urlCheck.valid && rawAnonKey && !supabaseConfigError);
+export const isSupabaseConfigured = Boolean(urlCheck.valid && keyCheck.valid && !supabaseConfigError);
+export const isProductionRuntime = isProductionBuild;
+
+export interface SupabaseClientDiagnostics {
+  mode: 'production' | 'development';
+  hasUrl: boolean;
+  urlValid: boolean;
+  urlHost: string | null;
+  hasAnonKey: boolean;
+  keyFormat: SupabaseKeyFormat;
+  configured: boolean;
+  configError: string | null;
+}
+
+export const supabaseDiagnostics: SupabaseClientDiagnostics = {
+  mode: isProductionBuild ? 'production' : 'development',
+  hasUrl: Boolean(rawUrlInput),
+  urlValid: urlCheck.valid,
+  urlHost: urlCheck.host,
+  hasAnonKey: Boolean(rawAnonKey),
+  keyFormat: keyCheck.format,
+  configured: isSupabaseConfigured,
+  configError: supabaseConfigError,
+};
+
+// Safe diagnostic logging (NEVER prints actual API keys, tokens, or secrets)
+if (typeof window !== 'undefined' && typeof console !== 'undefined') {
+  console.info('[JustEvent Supabase Config]', supabaseDiagnostics);
+}
 
 /**
  * Browser-safe Supabase fetch wrapper.
@@ -273,10 +417,18 @@ export function mapSupabaseAuthError(err: unknown): MappedAuthError {
     };
   }
 
-  if (lower.includes('invalid api key') || lower.includes('supabase configuration') || lower.includes('dashboard url')) {
+  if (lower.includes('invalid api key') || lower.includes('no api key found')) {
     return {
       code: 'CONFIG_ERROR',
-      message: 'Supabase authentication configuration error. Verify VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+      message:
+        'Supabase rejected the configured API key (Invalid API key). Verify that VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY belong to the same active Supabase project and trigger a fresh Vercel deployment.',
+    };
+  }
+
+  if (lower.includes('supabase configuration') || lower.includes('dashboard url') || lower.includes('sb_secret_') || lower.includes('service_role')) {
+    return {
+      code: 'CONFIG_ERROR',
+      message: raw || 'Supabase authentication configuration error. Verify VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
     };
   }
 

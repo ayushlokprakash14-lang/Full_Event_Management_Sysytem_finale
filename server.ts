@@ -7,6 +7,7 @@ import {
   clearSessionCookie,
   createSession,
   getServerSupabaseConfig,
+  getServerSupabaseDiagnostics,
   hashPassword,
   optionalAuth,
   requireAuth,
@@ -33,12 +34,31 @@ import {
 import { registerExpansionRoutes } from './src/server/expansionRoutes.ts';
 import {
   cancelRegistrationInSupabase,
+  checkinRegistrationInSupabase,
   fetchEventRegistrationCountsFromSupabase,
   fetchEventRegistrationsForOrganiserFromSupabase,
   fetchMyRegistrationsFromSupabase,
   registerForEventInSupabase,
   SupabaseRegistrationError,
 } from './src/server/supabaseRegistrations.ts';
+import {
+  checkSupabaseConnectivity,
+  createAnnouncementInSupabase,
+  createEventInSupabase,
+  deleteDraftEventInSupabase,
+  fetchAllOrganiserRegistrationsFromSupabase,
+  fetchNotificationsFromSupabase,
+  fetchOrganiserAnnouncementsFromSupabase,
+  fetchOrganiserEventsFromSupabase,
+  fetchParticipantAnnouncementsFromSupabase,
+  fetchParticipantCertificatesFromSupabase,
+  fetchPublishedEventsFromSupabase,
+  fetchSingleEventFromSupabase,
+  isUuid,
+  markNotificationsReadInSupabase,
+  updateEventInSupabase,
+  updateEventStatusInSupabase,
+} from './src/server/supabaseStore.ts';
 import type {
   AnnouncementPriority,
   CheckInResult,
@@ -74,8 +94,9 @@ app.all('/api/supabase/*', express.raw({ type: '*/*', limit: '2mb' }), async (re
   const sbConfig = getServerSupabaseConfig();
   if (!sbConfig) {
     res.status(501).json({
-      error: 'Supabase server proxy is not configured.',
+      error: getServerSupabaseDiagnostics().configError || 'Supabase server proxy is not configured.',
       code: 'PROXY_NOT_CONFIGURED',
+      diagnostics: getServerSupabaseDiagnostics(),
     });
     return;
   }
@@ -105,7 +126,6 @@ app.all('/api/supabase/*', express.raw({ type: '*/*', limit: '2mb' }), async (re
   const allowedIncomingHeaders = [
     'accept',
     'accept-profile',
-    'apikey',
     'authorization',
     'content-profile',
     'content-type',
@@ -114,6 +134,9 @@ app.all('/api/supabase/*', express.raw({ type: '*/*', limit: '2mb' }), async (re
     'x-client-info',
     'x-supabase-api-version',
   ];
+  const incomingClientApikey =
+    typeof req.headers.apikey === 'string' ? req.headers.apikey.trim() : '';
+
   for (const name of allowedIncomingHeaders) {
     const val = req.headers[name];
     if (typeof val === 'string' && val) {
@@ -122,8 +145,16 @@ app.all('/api/supabase/*', express.raw({ type: '*/*', limit: '2mb' }), async (re
       forwardHeaders.set(name, val.join(', '));
     }
   }
-  if (!forwardHeaders.has('apikey')) {
-    forwardHeaders.set('apikey', sbConfig.anonKey);
+
+  // Always pair targetUrl (sbConfig.url) with its authoritative server anon/publishable key
+  // so stale frontend bundles never send mismatched apikey headers.
+  forwardHeaders.set('apikey', sbConfig.anonKey);
+
+  // If the client passed its own anon/publishable key in Authorization (unauthenticated SDK call),
+  // keep it synchronized with sbConfig.anonKey while preserving real user session JWTs untouched.
+  const incomingAuth = forwardHeaders.get('authorization');
+  if (incomingAuth && incomingClientApikey && incomingAuth === `Bearer ${incomingClientApikey}`) {
+    forwardHeaders.set('authorization', `Bearer ${sbConfig.anonKey}`);
   }
 
   const method = req.method.toUpperCase();
@@ -561,6 +592,14 @@ function getScheduleForEvent(eventId: string): ScheduleItem[] {
 // ============================================================================
 
 app.post('/api/auth/register', (req, res) => {
+  if (process.env.VERCEL) {
+    res.status(503).json({
+      error:
+        'Production deployments use Supabase Auth for permanent accounts. Verify VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel and redeploy.',
+      code: 'SUPABASE_AUTH_REQUIRED',
+    });
+    return;
+  }
   try {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -657,6 +696,14 @@ app.post('/api/auth/register', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
+  if (process.env.VERCEL) {
+    res.status(503).json({
+      error:
+        'Production deployments use Supabase Auth for permanent accounts. Verify VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Vercel and redeploy.',
+      code: 'SUPABASE_AUTH_REQUIRED',
+    });
+    return;
+  }
   try {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -909,58 +956,90 @@ app.get('/api/events/public', optionalAuth, async (req: AuthenticatedRequest, re
     const fee = typeof req.query.fee === 'string' ? req.query.fee.trim().toLowerCase() : '';
     const phase = typeof req.query.phase === 'string' ? req.query.phase.trim().toLowerCase() : '';
 
-    const conditions = [`e.status IN ('published', 'completed')`];
-    const params: string[] = [];
+    // 1. Fetch permanent published/completed events from Supabase PostgreSQL + read-only showcase catalog
+    const [sbEvents, sbCountsMap] = await Promise.all([
+      fetchPublishedEventsFromSupabase(req.supabaseAccessToken),
+      fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken),
+    ]);
 
-    if (category && category !== 'All') {
-      conditions.push('e.category = ?');
-      params.push(category);
-    }
-    if (mode && VALID_MODES.includes(mode as EventMode)) {
-      conditions.push(`COALESCE(e.event_mode, 'offline') = ?`);
-      params.push(mode);
-    }
-    if (fee === 'free') {
-      conditions.push('COALESCE(e.entry_fee, 0) = 0');
-    } else if (fee === 'paid') {
-      conditions.push('COALESCE(e.entry_fee, 0) > 0');
-    }
-    if (search) {
-      conditions.push(
-        '(LOWER(e.title) LIKE ? OR LOWER(e.description) LIKE ? OR LOWER(e.venue) LIKE ? OR LOWER(COALESCE(e.tags, \'\')) LIKE ? OR LOWER(p.full_name) LIKE ?)',
-      );
-      const like = `%${search}%`;
-      params.push(like, like, like, like, like);
-    }
-
-    const rows = db
+    const localRows = db
       .prepare(
         `${EVENT_SELECT_BASE}
-         WHERE ${conditions.join(' AND ')}
+         WHERE e.status IN ('published', 'completed')
          ORDER BY
            CASE WHEN e.status = 'completed' THEN 1 ELSE 0 END ASC,
            CASE WHEN e.status = 'completed' THEN e.event_date END DESC,
            CASE WHEN e.status <> 'completed' THEN e.event_date END ASC`,
       )
-      .all(...params) as unknown as EventRow[];
+      .all() as unknown as EventRow[];
+
+    const localBaseCountsMap = sbCountsMap ? getAllNonSupabaseLocalCountsMap() : null;
+
+    // Merge Supabase events first (authoritative), then demo/local events not already in Supabase
+    const mergedMap = new Map<string, EventItem>();
+    for (const ev of sbEvents) {
+      const sbCount = sbCountsMap?.get(ev.id);
+      const hydrated = applySupabaseCountsToEvent(
+        ev,
+        ev.schedule?.length || 0,
+        { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 },
+        sbCount,
+      );
+      mergedMap.set(ev.id, hydrated);
+    }
+
+    for (const row of localRows) {
+      if (mergedMap.has(row.id)) continue;
+      // On Vercel production, only merge read-only seeded demo catalog rows (never stale ephemeral /tmp user events)
+      if (process.env.VERCEL && !row.is_demo) continue;
+      let mapped = mapEventRow(row);
+      if (sbCountsMap && localBaseCountsMap) {
+        const localBase = localBaseCountsMap.get(row.id) || { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 };
+        mapped = applySupabaseCountsToEvent(mapped, Number(row.schedule_count || 0), localBase, sbCountsMap.get(row.id));
+      }
+      mergedMap.set(row.id, mapped);
+    }
 
     const nowMs = Date.now();
-    const filteredRows = phase && phase !== 'all'
-      ? rows.filter((r) => {
-          const start = new Date(r.event_date).getTime();
-          const end = r.end_date ? new Date(r.end_date).getTime() : start + 4 * 60 * 60 * 1000;
-          const computed =
-            r.status === 'completed' || nowMs > end
-              ? 'completed'
-              : nowMs >= start && nowMs <= end
-                ? 'ongoing'
-                : 'upcoming';
-          return computed === phase;
-        })
-      : rows;
+    const filteredEvents = Array.from(mergedMap.values()).filter((ev) => {
+      if (category && category !== 'All' && ev.category !== category) return false;
+      if (mode && VALID_MODES.includes(mode as EventMode) && ev.eventMode !== mode) return false;
+      if (fee === 'free' && Number(ev.entryFee || 0) !== 0) return false;
+      if (fee === 'paid' && Number(ev.entryFee || 0) <= 0) return false;
+      if (search) {
+        const haystack = [
+          ev.title,
+          ev.description,
+          ev.venue,
+          ev.organiserName,
+          ...(ev.tags || []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(search)) return false;
+      }
+      if (phase && phase !== 'all') {
+        const start = new Date(ev.eventDate).getTime();
+        const end = ev.endDate ? new Date(ev.endDate).getTime() : start + 4 * 60 * 60 * 1000;
+        const computed =
+          ev.status === 'completed' || nowMs > end
+            ? 'completed'
+            : nowMs >= start && nowMs <= end
+              ? 'ongoing'
+              : 'upcoming';
+        if (computed !== phase) return false;
+      }
+      return true;
+    });
 
-    const sbCountsMap = await fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken);
-    const localBaseCountsMap = sbCountsMap ? getAllNonSupabaseLocalCountsMap() : null;
+    filteredEvents.sort((a, b) => {
+      const aComp = a.status === 'completed' ? 1 : 0;
+      const bComp = b.status === 'completed' ? 1 : 0;
+      if (aComp !== bComp) return aComp - bComp;
+      const aTime = new Date(a.eventDate).getTime();
+      const bTime = new Date(b.eventDate).getTime();
+      return aComp === 1 ? bTime - aTime : aTime - bTime;
+    });
 
     const userRegistrations = new Map<string, RegistrationItem>();
     if (req.user) {
@@ -972,7 +1051,6 @@ app.get('/api/events/public', optionalAuth, async (req: AuthenticatedRequest, re
           }
         } catch (err) {
           if (err instanceof SupabaseRegistrationError && err.code === 'MIGRATION_REQUIRED') {
-            // Public catalog still loads gracefully before migration 004 is applied
             console.warn('Supabase persistent_registrations table not yet initialized.');
           } else {
             throw err;
@@ -1018,17 +1096,10 @@ app.get('/api/events/public', optionalAuth, async (req: AuthenticatedRequest, re
       }
     }
 
-    const events = filteredRows.map((row) => {
-      let mapped = mapEventRow(row);
-      if (sbCountsMap && localBaseCountsMap) {
-        const localBase = localBaseCountsMap.get(row.id) || { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 };
-        mapped = applySupabaseCountsToEvent(mapped, Number(row.schedule_count || 0), localBase, sbCountsMap.get(row.id));
-      }
-      return {
-        ...mapped,
-        myRegistration: userRegistrations.get(row.id) ?? null,
-      };
-    });
+    const events = filteredEvents.map((ev) => ({
+      ...ev,
+      myRegistration: userRegistrations.get(ev.id) ?? null,
+    }));
 
     res.json({ events });
   } catch (error) {
@@ -1040,30 +1111,48 @@ app.get('/api/events/public', optionalAuth, async (req: AuthenticatedRequest, re
 app.get('/api/events/public/:id', optionalAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
-    const row = db
-      .prepare(`${EVENT_SELECT_BASE} WHERE e.id = ?`)
-      .get(eventId) as unknown as EventRow | undefined;
+    const sbEvent = await fetchSingleEventFromSupabase(eventId, req.supabaseAccessToken);
+    let event: EventItem | null = null;
+    let isSupabaseOwnedEvent = false;
+    let scheduleCount = 0;
 
-    if (!row) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
+    if (sbEvent) {
+      const isOwner = req.user?.id === sbEvent.organiserId;
+      if (sbEvent.status === 'draft' && !isOwner) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+      event = sbEvent;
+      isSupabaseOwnedEvent = true;
+      scheduleCount = sbEvent.schedule?.length || 0;
+    } else {
+      const row = db
+        .prepare(`${EVENT_SELECT_BASE} WHERE e.id = ?`)
+        .get(eventId) as unknown as EventRow | undefined;
+
+      if (!row || (process.env.VERCEL && !row.is_demo)) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      const isOwner = req.user?.id === row.organiser_id;
+      if (row.status === 'draft' && !isOwner) {
+        res.status(404).json({ error: 'Event not found.' });
+        return;
+      }
+
+      event = mapEventRow(row);
+      event.schedule = getScheduleForEvent(event.id);
+      scheduleCount = Number(row.schedule_count || event.schedule.length);
     }
-
-    // Only organiser who owns it can view draft/cancelled events via detail endpoint
-    const isOwner = req.user?.id === row.organiser_id;
-    if (row.status === 'draft' && !isOwner) {
-      res.status(404).json({ error: 'Event not found.' });
-      return;
-    }
-
-    let event = mapEventRow(row);
-    event.schedule = getScheduleForEvent(event.id);
 
     const sbCountsMap = await fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken);
     if (sbCountsMap) {
-      const localBase = getNonSupabaseLocalCounts(event.id);
+      const localBase = isSupabaseOwnedEvent
+        ? { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 }
+        : getNonSupabaseLocalCounts(event.id);
       event = {
-        ...applySupabaseCountsToEvent(event, Number(row.schedule_count || 0), localBase, sbCountsMap.get(event.id)),
+        ...applySupabaseCountsToEvent(event, scheduleCount, localBase, sbCountsMap.get(event.id)),
         schedule: event.schedule,
       };
     }
@@ -1140,10 +1229,9 @@ app.post('/api/events/:id/register', requireAuth, async (req: AuthenticatedReque
     const user = req.user!;
     const eventId = req.params.id;
 
-    // Validate event eligibility before persisting
-    const eventMeta = db
-      .prepare('SELECT id, organiser_id, title, status, capacity, registration_deadline FROM events WHERE id = ?')
-      .get(eventId) as
+    // Validate event eligibility before persisting (check Supabase PostgreSQL first, then demo catalog)
+    const sbEvent = await fetchSingleEventFromSupabase(eventId, req.supabaseAccessToken);
+    let eventMeta:
       | {
           id: string;
           organiser_id: string;
@@ -1151,8 +1239,37 @@ app.post('/api/events/:id/register', requireAuth, async (req: AuthenticatedReque
           status: EventStatus;
           capacity: number;
           registration_deadline: string;
+          fromSupabase: boolean;
         }
       | undefined;
+
+    if (sbEvent) {
+      eventMeta = {
+        id: sbEvent.id,
+        organiser_id: sbEvent.organiserId,
+        title: sbEvent.title,
+        status: sbEvent.status,
+        capacity: sbEvent.capacity,
+        registration_deadline: sbEvent.registrationDeadline,
+        fromSupabase: true,
+      };
+    } else {
+      const localMeta = db
+        .prepare('SELECT id, organiser_id, title, status, capacity, registration_deadline FROM events WHERE id = ?')
+        .get(eventId) as
+        | {
+            id: string;
+            organiser_id: string;
+            title: string;
+            status: EventStatus;
+            capacity: number;
+            registration_deadline: string;
+          }
+        | undefined;
+      if (localMeta) {
+        eventMeta = { ...localMeta, fromSupabase: false };
+      }
+    }
 
     if (!eventMeta) {
       res.status(404).json({ error: 'Event not found.' });
@@ -1169,12 +1286,12 @@ app.post('/api/events/:id/register', requireAuth, async (req: AuthenticatedReque
 
     // Permanent Supabase PostgreSQL source of truth when authenticated via Supabase Auth
     if (req.supabaseAccessToken) {
-      const localBase = getNonSupabaseLocalCounts(eventId);
+      const localBaseCount = eventMeta.fromSupabase ? 0 : getNonSupabaseLocalCounts(eventId).confirmedCount;
       const registration = await registerForEventInSupabase(req.supabaseAccessToken, {
         eventId: eventMeta.id,
         organiserId: eventMeta.organiser_id,
         capacity: eventMeta.capacity,
-        baseConfirmedCount: localBase.confirmedCount,
+        baseConfirmedCount: localBaseCount,
         participantName: user.fullName,
         participantEmail: user.email,
       });
@@ -1294,27 +1411,32 @@ app.post('/api/registrations/:id/cancel', requireAuth, async (req: Authenticated
         return;
       }
 
-      const eventMeta = db
-        .prepare('SELECT id, title, capacity, organiser_id, status FROM events WHERE id = ?')
-        .get(target.eventId) as
-        | { id: string; title: string; capacity: number; organiser_id: string; status: EventStatus }
-        | undefined;
+      const sbEvent = await fetchSingleEventFromSupabase(target.eventId, req.supabaseAccessToken);
+      const localEvent = sbEvent
+        ? undefined
+        : (db
+            .prepare('SELECT id, title, capacity, organiser_id, status FROM events WHERE id = ?')
+            .get(target.eventId) as
+            | { id: string; title: string; capacity: number; organiser_id: string; status: EventStatus }
+            | undefined);
 
-      if (eventMeta?.status === 'completed') {
+      const eventStatus = sbEvent?.status ?? localEvent?.status;
+      if (eventStatus === 'completed') {
         res.status(400).json({ error: 'Completed event registrations cannot be cancelled.' });
         return;
       }
 
-      const localBase = getNonSupabaseLocalCounts(target.eventId);
+      const baseConfirmedCount = sbEvent ? 0 : getNonSupabaseLocalCounts(target.eventId).confirmedCount;
       const result = await cancelRegistrationInSupabase(req.supabaseAccessToken, {
         registrationId: regId,
-        capacity: eventMeta?.capacity || 100,
-        baseConfirmedCount: localBase.confirmedCount,
-        eventTitle: eventMeta?.title || 'Event',
+        capacity: sbEvent?.capacity || localEvent?.capacity || 100,
+        baseConfirmedCount,
+        eventTitle: sbEvent?.title || localEvent?.title || 'Event',
       });
 
-      if (eventMeta?.organiser_id) {
-        notifyOrganiserUpdate(eventMeta.organiser_id, {
+      const organiserId = sbEvent?.organiserId || localEvent?.organiser_id;
+      if (organiserId) {
+        notifyOrganiserUpdate(organiserId, {
           type: 'registration_cancelled',
           eventId: target.eventId,
         });
@@ -1449,22 +1571,50 @@ app.post('/api/registrations/:id/cancel', requireAuth, async (req: Authenticated
 app.get('/api/registrations/mine', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     if (req.supabaseAccessToken) {
-      const [sbRegs, sbCountsMap] = await Promise.all([
+      const [sbRegs, sbCountsMap, sbCerts, sbPublishedEvents] = await Promise.all([
         fetchMyRegistrationsFromSupabase(req.supabaseAccessToken, req.user!.id),
         fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken),
+        fetchParticipantCertificatesFromSupabase(req.supabaseAccessToken, req.user!.id),
+        fetchPublishedEventsFromSupabase(req.supabaseAccessToken),
       ]);
 
+      const sbEventMap = new Map(sbPublishedEvents.map((e) => [e.id, e]));
+      const sbCertByEvent = new Map(sbCerts.map((c) => [c.eventId, c.certificateCode]));
+
+      // Hydrate any missing UUID event directly (e.g. cancelled event)
+      for (const reg of sbRegs) {
+        if (isUuid(reg.eventId) && !sbEventMap.has(reg.eventId)) {
+          const single = await fetchSingleEventFromSupabase(reg.eventId, req.supabaseAccessToken);
+          if (single) sbEventMap.set(single.id, single);
+        }
+      }
+
       const registrations: RegistrationItem[] = sbRegs.map((reg) => {
-        const cert = db
-          .prepare('SELECT certificate_code FROM certificates WHERE event_id = ? AND participant_id = ?')
-          .get(reg.eventId, req.user!.id) as { certificate_code: string } | undefined;
+        const sbEv = sbEventMap.get(reg.eventId);
+        const sbCount = sbCountsMap?.get(reg.eventId);
+        const eventSummary: RegistrationItem['event'] | undefined = sbEv
+          ? {
+              id: sbEv.id,
+              title: sbEv.title,
+              venue: sbEv.venue,
+              eventDate: sbEv.eventDate,
+              registrationDeadline: sbEv.registrationDeadline,
+              category: sbEv.category,
+              status: sbEv.status,
+              imageUrl: sbEv.imageUrl,
+              organiserName: sbEv.organiserName,
+              organiserOrganization: sbEv.organiserOrganization,
+              capacity: sbEv.capacity,
+              confirmedCount: sbCount?.confirmedCount || 0,
+            }
+          : hydrateEventSummaryForRegistration(reg.eventId, sbCountsMap);
 
         return {
           ...reg,
           participantName: reg.participantName || req.user!.fullName,
           participantEmail: reg.participantEmail || req.user!.email,
-          certificateCode: cert?.certificate_code ?? null,
-          event: hydrateEventSummaryForRegistration(reg.eventId, sbCountsMap),
+          certificateCode: sbCertByEvent.get(reg.eventId) ?? null,
+          event: eventSummary,
         };
       });
 
@@ -1563,19 +1713,75 @@ app.get('/api/registrations/mine', requireAuth, async (req: AuthenticatedRequest
 
 app.get('/api/participant/announcements', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    let activeEventIds: string[] = [];
     if (req.supabaseAccessToken) {
-      try {
-        const sbRegs = await fetchMyRegistrationsFromSupabase(req.supabaseAccessToken, req.user!.id);
-        activeEventIds = sbRegs
-          .filter((r) => r.status === 'confirmed' || r.status === 'waitlisted')
-          .map((r) => r.eventId);
-      } catch {
-        activeEventIds = [];
+      const [sbAnns, sbRegs] = await Promise.all([
+        fetchParticipantAnnouncementsFromSupabase(req.supabaseAccessToken),
+        fetchMyRegistrationsFromSupabase(req.supabaseAccessToken, req.user!.id).catch(() => []),
+      ]);
+
+      const activeDemoEventIds = sbRegs
+        .filter((r) => (r.status === 'confirmed' || r.status === 'waitlisted') && !isUuid(r.eventId))
+        .map((r) => r.eventId);
+
+      const merged = [...sbAnns];
+      if (activeDemoEventIds.length > 0) {
+        const placeholders = activeDemoEventIds.map(() => '?').join(', ');
+        const demoRows = db
+          .prepare(
+            `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
+             FROM announcements a
+             INNER JOIN events e ON e.id = a.event_id
+             INNER JOIN profiles p ON p.id = a.organiser_id
+             WHERE a.event_id IN (${placeholders})
+             ORDER BY a.created_at DESC`,
+          )
+          .all(...activeDemoEventIds) as {
+          id: string;
+          event_id: string;
+          event_title: string;
+          organiser_id: string;
+          organiser_name: string;
+          title: string;
+          message: string;
+          priority: AnnouncementPriority;
+          created_at: string;
+        }[];
+
+        for (const a of demoRows) {
+          merged.push({
+            id: a.id,
+            eventId: a.event_id,
+            eventTitle: a.event_title,
+            organiserId: a.organiser_id,
+            organiserName: a.organiser_name,
+            title: a.title,
+            message: a.message,
+            priority: a.priority,
+            createdAt: a.created_at,
+          });
+        }
       }
+
+      merged.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      res.json({ announcements: merged, storage: 'supabase' });
+      return;
     }
 
-    type AnnRow = {
+    const rows = db
+      .prepare(
+        `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
+         FROM announcements a
+         INNER JOIN events e ON e.id = a.event_id
+         INNER JOIN profiles p ON p.id = a.organiser_id
+         WHERE EXISTS (
+           SELECT 1 FROM registrations r
+           WHERE r.event_id = a.event_id
+             AND r.participant_id = ?
+             AND r.status IN ('confirmed', 'waitlisted')
+         )
+         ORDER BY a.created_at DESC`,
+      )
+      .all(req.user!.id) as {
       id: string;
       event_id: string;
       event_title: string;
@@ -1585,42 +1791,7 @@ app.get('/api/participant/announcements', requireAuth, async (req: Authenticated
       message: string;
       priority: AnnouncementPriority;
       created_at: string;
-    };
-
-    let rows: AnnRow[];
-    if (req.supabaseAccessToken) {
-      if (activeEventIds.length === 0) {
-        rows = [];
-      } else {
-        const placeholders = activeEventIds.map(() => '?').join(', ');
-        rows = db
-          .prepare(
-            `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
-             FROM announcements a
-             INNER JOIN events e ON e.id = a.event_id
-             INNER JOIN profiles p ON p.id = a.organiser_id
-             WHERE a.event_id IN (${placeholders})
-             ORDER BY a.created_at DESC`,
-          )
-          .all(...activeEventIds) as AnnRow[];
-      }
-    } else {
-      rows = db
-        .prepare(
-          `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
-           FROM announcements a
-           INNER JOIN events e ON e.id = a.event_id
-           INNER JOIN profiles p ON p.id = a.organiser_id
-           WHERE EXISTS (
-             SELECT 1 FROM registrations r
-             WHERE r.event_id = a.event_id
-               AND r.participant_id = ?
-               AND r.status IN ('confirmed', 'waitlisted')
-           )
-           ORDER BY a.created_at DESC`,
-        )
-        .all(req.user!.id) as AnnRow[];
-    }
+    }[];
 
     res.json({
       announcements: rows.map((a) => ({
@@ -1641,8 +1812,14 @@ app.get('/api/participant/announcements', requireAuth, async (req: Authenticated
   }
 });
 
-app.get('/api/participant/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/participant/notifications', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
+    if (req.supabaseAccessToken) {
+      const notifications = await fetchNotificationsFromSupabase(req.supabaseAccessToken, req.user!.id);
+      res.json({ notifications, storage: 'supabase' });
+      return;
+    }
+
     const rows = db
       .prepare(
         `SELECT id, user_id, event_id, type, title, message, is_read, created_at
@@ -1680,8 +1857,13 @@ app.get('/api/participant/notifications', requireAuth, (req: AuthenticatedReques
   }
 });
 
-app.post('/api/participant/notifications/read', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/participant/notifications/read', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
+    if (req.supabaseAccessToken) {
+      await markNotificationsReadInSupabase(req.supabaseAccessToken, req.user!.id);
+      res.json({ ok: true, storage: 'supabase' });
+      return;
+    }
     db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
     res.json({ ok: true });
   } catch (error) {
@@ -1690,8 +1872,14 @@ app.post('/api/participant/notifications/read', requireAuth, (req: Authenticated
   }
 });
 
-app.get('/api/participant/certificates', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/participant/certificates', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
+    if (req.supabaseAccessToken) {
+      const certificates = await fetchParticipantCertificatesFromSupabase(req.supabaseAccessToken, req.user!.id);
+      res.json({ certificates, storage: 'supabase' });
+      return;
+    }
+
     const rows = db
       .prepare(
         `SELECT
@@ -1784,6 +1972,42 @@ app.get('/api/organiser/stream', requireAuth, requireRole('organiser'), (req: Au
 app.get('/api/organiser/events', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const includeDemo = req.query.includeDemo === 'true';
+
+    if (req.supabaseAccessToken) {
+      const [sbEvents, sbCountsMap] = await Promise.all([
+        fetchOrganiserEventsFromSupabase(req.supabaseAccessToken, req.user!.id),
+        fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken),
+      ]);
+
+      const hydratedSbEvents = sbEvents.map((ev) =>
+        applySupabaseCountsToEvent(
+          ev,
+          ev.schedule?.length || 0,
+          { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 },
+          sbCountsMap?.get(ev.id),
+        ),
+      );
+
+      const events: EventItem[] = [...hydratedSbEvents];
+      if (includeDemo) {
+        const localBaseCountsMap = sbCountsMap ? getAllNonSupabaseLocalCountsMap() : null;
+        const demoRows = db
+          .prepare(`${EVENT_SELECT_BASE} WHERE COALESCE(e.is_demo, 0) = 1 ORDER BY e.event_date DESC`)
+          .all() as unknown as EventRow[];
+        for (const row of demoRows) {
+          let mapped = mapEventRow(row);
+          if (sbCountsMap && localBaseCountsMap) {
+            const localBase = localBaseCountsMap.get(row.id) || { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 };
+            mapped = applySupabaseCountsToEvent(mapped, Number(row.schedule_count || 0), localBase, sbCountsMap.get(row.id));
+          }
+          events.push({ ...mapped, schedule: getScheduleForEvent(row.id) });
+        }
+      }
+
+      res.json({ events, storage: 'supabase' });
+      return;
+    }
+
     const rows = includeDemo
       ? (db
           .prepare(
@@ -1813,6 +2037,10 @@ app.get('/api/organiser/events', requireAuth, requireRole('organiser'), async (r
 
     res.json({ events });
   } catch (error) {
+    if (error instanceof SupabaseRegistrationError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     console.error('Organiser events error:', error);
     res.status(500).json({ error: 'Failed to load your events.' });
   }
@@ -1931,7 +2159,7 @@ function validateEventPayload(body: Record<string, unknown>) {
   } as const;
 }
 
-app.post('/api/organiser/events', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.post('/api/organiser/events', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const validated = validateEventPayload(req.body ?? {});
     if ('error' in validated) {
@@ -1939,6 +2167,20 @@ app.post('/api/organiser/events', requireAuth, requireRole('organiser'), (req: A
       return;
     }
     const { data } = validated;
+
+    if (req.supabaseAccessToken) {
+      const created = await createEventInSupabase(req.supabaseAccessToken, req.user!, data);
+      const event = applySupabaseCountsToEvent(
+        created,
+        created.schedule?.length || 0,
+        { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 },
+        undefined,
+      );
+      notifyOrganiserUpdate(req.user!.id, { type: 'event_created', eventId: event.id });
+      res.status(201).json({ event, storage: 'supabase' });
+      return;
+    }
+
     const eventId = generateId();
 
     runTransaction(() => {
@@ -1991,14 +2233,62 @@ app.post('/api/organiser/events', requireAuth, requireRole('organiser'), (req: A
     notifyOrganiserUpdate(req.user!.id, { type: 'event_created', eventId });
     res.status(201).json({ event });
   } catch (error) {
+    if (error instanceof SupabaseRegistrationError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     console.error('Create event error:', error);
     res.status(500).json({ error: 'Failed to create event.' });
   }
 });
 
-app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
+    const validated = validateEventPayload(req.body ?? {});
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const { data } = validated;
+
+    if (req.supabaseAccessToken) {
+      const existingDemo = db
+        .prepare('SELECT COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+        .get(eventId) as { is_demo: number } | undefined;
+      if (existingDemo?.is_demo) {
+        res.status(403).json({ error: 'Demo showcase events are read-only. Create your own event to edit it.' });
+        return;
+      }
+
+      const existingSb = await fetchSingleEventFromSupabase(eventId, req.supabaseAccessToken);
+      if (!existingSb || existingSb.organiserId !== req.user!.id) {
+        res.status(404).json({ error: 'Event not found or access denied.' });
+        return;
+      }
+
+      const sbCountsMap = await fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken);
+      const currentConfirmed = sbCountsMap?.get(eventId)?.confirmedCount || 0;
+      if (data.capacity < currentConfirmed) {
+        res.status(400).json({
+          error: `Capacity cannot be reduced below current confirmed registrations (${currentConfirmed}).`,
+        });
+        return;
+      }
+
+      const updated = await updateEventInSupabase(req.supabaseAccessToken, eventId, req.user!, data);
+      const refreshedCounts = await fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken);
+      const event = applySupabaseCountsToEvent(
+        updated,
+        updated.schedule?.length || 0,
+        { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 },
+        refreshedCounts?.get(eventId),
+      );
+      notifyOrganiserUpdate(req.user!.id, { type: 'event_updated', eventId });
+      res.json({ event, storage: 'supabase' });
+      return;
+    }
+
     const existing = db
       .prepare('SELECT id, organiser_id, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
       .get(eventId) as { id: string; organiser_id: string; is_demo: number } | undefined;
@@ -2011,13 +2301,6 @@ app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
     }
-
-    const validated = validateEventPayload(req.body ?? {});
-    if ('error' in validated) {
-      res.status(400).json({ error: validated.error });
-      return;
-    }
-    const { data } = validated;
 
     const confirmedRow = db
       .prepare(`SELECT COUNT(*) as count FROM registrations WHERE event_id = ? AND status = 'confirmed'`)
@@ -2122,18 +2405,43 @@ app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req
     notifyOrganiserUpdate(req.user!.id, { type: 'event_updated', eventId });
     res.json({ event });
   } catch (error) {
+    if (error instanceof SupabaseRegistrationError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     console.error('Update event error:', error);
     res.status(500).json({ error: 'Failed to update event.' });
   }
 });
 
-app.patch('/api/organiser/events/:id/status', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.patch('/api/organiser/events/:id/status', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
     const nextStatus = req.body?.status as EventStatus;
 
     if (!VALID_STATUSES.includes(nextStatus)) {
       res.status(400).json({ error: 'Invalid event status.' });
+      return;
+    }
+
+    if (req.supabaseAccessToken) {
+      const existingDemo = db
+        .prepare('SELECT COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+        .get(eventId) as { is_demo: number } | undefined;
+      if (existingDemo?.is_demo) {
+        res.status(403).json({ error: 'Demo showcase events are read-only.' });
+        return;
+      }
+      const updated = await updateEventStatusInSupabase(req.supabaseAccessToken, eventId, req.user!.id, nextStatus);
+      const sbCountsMap = await fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken);
+      const event = applySupabaseCountsToEvent(
+        updated,
+        updated.schedule?.length || 0,
+        { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 },
+        sbCountsMap?.get(eventId),
+      );
+      notifyOrganiserUpdate(req.user!.id, { type: 'event_status_changed', eventId, status: nextStatus });
+      res.json({ event, storage: 'supabase' });
       return;
     }
 
@@ -2180,14 +2488,33 @@ app.patch('/api/organiser/events/:id/status', requireAuth, requireRole('organise
     notifyOrganiserUpdate(req.user!.id, { type: 'event_status_changed', eventId, status: nextStatus });
     res.json({ event: { ...mapEventRow(row), schedule: getScheduleForEvent(eventId) } });
   } catch (error) {
+    if (error instanceof SupabaseRegistrationError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     console.error('Update status error:', error);
     res.status(500).json({ error: 'Failed to update event status.' });
   }
 });
 
-app.delete('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.delete('/api/organiser/events/:id', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
+
+    if (req.supabaseAccessToken) {
+      const existingDemo = db
+        .prepare('SELECT COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+        .get(eventId) as { is_demo: number } | undefined;
+      if (existingDemo?.is_demo) {
+        res.status(403).json({ error: 'Demo showcase events are read-only.' });
+        return;
+      }
+      await deleteDraftEventInSupabase(req.supabaseAccessToken, eventId, req.user!.id);
+      notifyOrganiserUpdate(req.user!.id, { type: 'event_deleted', eventId });
+      res.json({ ok: true, storage: 'supabase' });
+      return;
+    }
+
     const existing = db
       .prepare('SELECT id, organiser_id, status, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
       .get(eventId) as { id: string; organiser_id: string; status: EventStatus; is_demo: number } | undefined;
@@ -2209,6 +2536,10 @@ app.delete('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (
     notifyOrganiserUpdate(req.user!.id, { type: 'event_deleted', eventId });
     res.json({ ok: true });
   } catch (error) {
+    if (error instanceof SupabaseRegistrationError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     console.error('Delete event error:', error);
     res.status(500).json({ error: 'Failed to delete draft event.' });
   }
@@ -2217,6 +2548,20 @@ app.delete('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (
 app.get('/api/organiser/events/:id/registrations', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
+    const sbEvent = req.supabaseAccessToken
+      ? await fetchSingleEventFromSupabase(eventId, req.supabaseAccessToken)
+      : null;
+
+    if (sbEvent) {
+      if (sbEvent.organiserId !== req.user!.id) {
+        res.status(404).json({ error: 'Event not found or access denied.' });
+        return;
+      }
+      const sbRegs = await fetchEventRegistrationsForOrganiserFromSupabase(req.supabaseAccessToken!, eventId);
+      res.json({ registrations: sbRegs, storage: 'supabase' });
+      return;
+    }
+
     const event = db
       .prepare('SELECT id, organiser_id, title, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
       .get(eventId) as { id: string; organiser_id: string; title: string; is_demo: number } | undefined;
@@ -2297,7 +2642,7 @@ app.get('/api/organiser/events/:id/registrations', requireAuth, requireRole('org
 // Secure QR Validation & Check-In Endpoint (Server-Authoritative)
 // ============================================================================
 
-app.post('/api/organiser/events/:id/checkin', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.post('/api/organiser/events/:id/checkin', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
     const rawQr = typeof req.body?.qrToken === 'string' ? req.body.qrToken.trim() : '';
@@ -2305,6 +2650,85 @@ app.post('/api/organiser/events/:id/checkin', requireAuth, requireRole('organise
 
     if (!rawQr && !manualQuery) {
       res.status(400).json({ error: 'Please scan a QR pass or enter a registration code / attendee email.' });
+      return;
+    }
+
+    // Parse QR payload safely if JSON-encoded, otherwise treat as direct token string
+    let extractedToken = rawQr;
+    if (rawQr.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawQr) as Record<string, unknown>;
+        if (typeof parsed.qrToken === 'string') extractedToken = parsed.qrToken.trim();
+        else if (typeof parsed.token === 'string') extractedToken = parsed.token.trim();
+      } catch {
+        // Keep raw string
+      }
+    }
+
+    // Permanent Supabase PostgreSQL check-in + atomic certificate issuance
+    if (req.supabaseAccessToken) {
+      const demoRow = db
+        .prepare('SELECT COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+        .get(eventId) as { is_demo: number } | undefined;
+      if (demoRow?.is_demo) {
+        res.status(403).json({ error: 'Demo showcase events are read-only and cannot be checked in.' });
+        return;
+      }
+
+      const sbEvent = await fetchSingleEventFromSupabase(eventId, req.supabaseAccessToken);
+      if (!sbEvent || sbEvent.organiserId !== req.user!.id) {
+        res.status(404).json({ error: 'Event not found or access denied.' });
+        return;
+      }
+
+      const lookupValue = extractedToken || manualQuery;
+      const sbCheckin = await checkinRegistrationInSupabase(req.supabaseAccessToken, eventId, lookupValue);
+      if (!sbCheckin) {
+        res.status(503).json({
+          error:
+            'Supabase check-in RPC is not initialized. Run supabase/migrations/005_unified_production_persistence.sql in your Supabase SQL Editor.',
+          code: 'MIGRATION_REQUIRED',
+        });
+        return;
+      }
+
+      const codeMap: Record<string, CheckInResult['code']> = {
+        valid: 'CHECKED_IN',
+        duplicate: 'ALREADY_CHECKED_IN',
+        wrong_event: 'WRONG_EVENT',
+        not_confirmed: 'NOT_CONFIRMED',
+        not_found: 'NOT_FOUND',
+        invalid: 'NOT_FOUND',
+      };
+
+      const mappedCode = codeMap[sbCheckin.status] || 'NOT_FOUND';
+      const result: CheckInResult = {
+        success: sbCheckin.status === 'valid',
+        code: mappedCode,
+        message: sbCheckin.message,
+        registration: sbCheckin.registration
+          ? {
+              id: sbCheckin.registration.id,
+              registrationCode: sbCheckin.registration.registrationCode,
+              participantName: sbCheckin.registration.participantName || 'Participant',
+              participantEmail: sbCheckin.registration.participantEmail || '',
+              status: sbCheckin.registration.status,
+              checkedIn: sbCheckin.registration.checkedIn,
+              checkedInAt: sbCheckin.registration.checkedInAt,
+              eventTitle: sbEvent.title,
+            }
+          : undefined,
+      };
+
+      if (result.success) {
+        notifyOrganiserUpdate(req.user!.id, {
+          type: 'participant_checked_in',
+          eventId,
+          registration: result.registration,
+        });
+      }
+
+      res.status(result.success ? 200 : 409).json(result);
       return;
     }
 
@@ -2319,18 +2743,6 @@ app.post('/api/organiser/events/:id/checkin', requireAuth, requireRole('organise
     if (!event || event.organiser_id !== req.user!.id) {
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
-    }
-
-    // Parse QR payload safely if JSON-encoded, otherwise treat as direct token string
-    let extractedToken = rawQr;
-    if (rawQr.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(rawQr) as Record<string, unknown>;
-        if (typeof parsed.qrToken === 'string') extractedToken = parsed.qrToken.trim();
-        else if (typeof parsed.token === 'string') extractedToken = parsed.token.trim();
-      } catch {
-        // Keep raw string
-      }
     }
 
     const result: CheckInResult = runTransaction(() => {
@@ -2485,8 +2897,14 @@ app.post('/api/organiser/events/:id/checkin', requireAuth, requireRole('organise
 // Organiser Announcements
 // ============================================================================
 
-app.get('/api/organiser/announcements', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.get('/api/organiser/announcements', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
+    if (req.supabaseAccessToken) {
+      const announcements = await fetchOrganiserAnnouncementsFromSupabase(req.supabaseAccessToken, req.user!.id);
+      res.json({ announcements, storage: 'supabase' });
+      return;
+    }
+
     const rows = db
       .prepare(
         `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
@@ -2527,7 +2945,7 @@ app.get('/api/organiser/announcements', requireAuth, requireRole('organiser'), (
   }
 });
 
-app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
@@ -2542,6 +2960,35 @@ app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('or
     }
     if (!message || message.length < 5 || message.length > 2000) {
       res.status(400).json({ error: 'Announcement message must be 5–2000 characters.' });
+      return;
+    }
+
+    if (req.supabaseAccessToken) {
+      const demoRow = db
+        .prepare('SELECT COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+        .get(eventId) as { is_demo: number } | undefined;
+      if (demoRow?.is_demo) {
+        res.status(403).json({ error: 'Demo showcase events are read-only. Create your own event to publish announcements.' });
+        return;
+      }
+
+      const sbEvent = await fetchSingleEventFromSupabase(eventId, req.supabaseAccessToken);
+      if (!sbEvent || sbEvent.organiserId !== req.user!.id) {
+        res.status(404).json({ error: 'Event not found or access denied.' });
+        return;
+      }
+
+      const announcement = await createAnnouncementInSupabase(req.supabaseAccessToken, {
+        eventId: sbEvent.id,
+        eventTitle: sbEvent.title,
+        organiserId: req.user!.id,
+        organiserName: req.user!.fullName,
+        title,
+        message,
+        priority,
+      });
+
+      res.status(201).json({ announcement, storage: 'supabase' });
       return;
     }
 
@@ -2612,6 +3059,10 @@ app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('or
       },
     });
   } catch (error) {
+    if (error instanceof SupabaseRegistrationError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     console.error('Publish announcement error:', error);
     res.status(500).json({ error: 'Failed to publish announcement.' });
   }
@@ -2621,9 +3072,129 @@ app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('or
 // Live Event Analytics Routes (Real Database Aggregations Only)
 // ============================================================================
 
-app.get('/api/organiser/analytics', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+app.get('/api/organiser/analytics', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const includeDemo = req.query.includeDemo === 'true';
+
+    if (req.supabaseAccessToken) {
+      const [sbEvents, sbCountsMap, sbRegs] = await Promise.all([
+        fetchOrganiserEventsFromSupabase(req.supabaseAccessToken, req.user!.id),
+        fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken),
+        fetchAllOrganiserRegistrationsFromSupabase(req.supabaseAccessToken, req.user!.id),
+      ]);
+
+      const events: EventItem[] = sbEvents.map((ev) =>
+        applySupabaseCountsToEvent(
+          ev,
+          ev.schedule?.length || 0,
+          { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 },
+          sbCountsMap?.get(ev.id),
+        ),
+      );
+
+      const trendMap = new Map<string, { confirmed: number; waitlisted: number; total: number }>();
+      for (const r of sbRegs) {
+        if (r.status !== 'confirmed' && r.status !== 'waitlisted') continue;
+        const d = (r.registeredAt || '').slice(0, 10);
+        if (!d) continue;
+        const bucket = trendMap.get(d) || { confirmed: 0, waitlisted: 0, total: 0 };
+        if (r.status === 'confirmed') bucket.confirmed++;
+        if (r.status === 'waitlisted') bucket.waitlisted++;
+        bucket.total++;
+        trendMap.set(d, bucket);
+      }
+
+      if (includeDemo) {
+        const localBaseCountsMap = sbCountsMap ? getAllNonSupabaseLocalCountsMap() : null;
+        const demoRows = db
+          .prepare(`${EVENT_SELECT_BASE} WHERE COALESCE(e.is_demo, 0) = 1 ORDER BY e.event_date ASC`)
+          .all() as unknown as EventRow[];
+        for (const row of demoRows) {
+          let mapped = mapEventRow(row);
+          if (sbCountsMap && localBaseCountsMap) {
+            const localBase = localBaseCountsMap.get(row.id) || { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 };
+            mapped = applySupabaseCountsToEvent(mapped, Number(row.schedule_count || 0), localBase, sbCountsMap.get(row.id));
+          }
+          events.push(mapped);
+        }
+
+        const demoTrends = db
+          .prepare(
+            `SELECT SUBSTR(r.registered_at, 1, 10) AS reg_date,
+                    SUM(CASE WHEN r.status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed,
+                    SUM(CASE WHEN r.status = 'waitlisted' THEN 1 ELSE 0 END) AS waitlisted,
+                    COUNT(*) AS total
+             FROM registrations r
+             INNER JOIN events e ON e.id = r.event_id
+             WHERE COALESCE(e.is_demo, 0) = 1 AND r.status IN ('confirmed', 'waitlisted')
+             GROUP BY SUBSTR(r.registered_at, 1, 10)`,
+          )
+          .all() as { reg_date: string; confirmed: number; waitlisted: number; total: number }[];
+        for (const t of demoTrends) {
+          const bucket = trendMap.get(t.reg_date) || { confirmed: 0, waitlisted: 0, total: 0 };
+          bucket.confirmed += Number(t.confirmed);
+          bucket.waitlisted += Number(t.waitlisted);
+          bucket.total += Number(t.total);
+          trendMap.set(t.reg_date, bucket);
+        }
+      }
+
+      let totalCapacity = 0;
+      let confirmedRegistrations = 0;
+      let waitlistedRegistrations = 0;
+      let checkedInParticipants = 0;
+      let publishedEvents = 0;
+      let draftEvents = 0;
+      let completedEvents = 0;
+
+      for (const ev of events) {
+        if (ev.status !== 'cancelled') totalCapacity += ev.capacity;
+        confirmedRegistrations += ev.confirmedCount;
+        waitlistedRegistrations += ev.waitlistCount;
+        checkedInParticipants += ev.checkedInCount;
+        if (ev.status === 'published') publishedEvents++;
+        if (ev.status === 'draft') draftEvents++;
+        if (ev.status === 'completed') completedEvents++;
+      }
+
+      const registrationTrends = Array.from(trendMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([date, b]) => ({ date, ...b }));
+
+      res.json({
+        storage: 'supabase',
+        analytics: {
+          totals: {
+            totalEvents: events.length,
+            publishedEvents,
+            draftEvents,
+            completedEvents,
+            totalRegistrations: confirmedRegistrations + waitlistedRegistrations,
+            confirmedRegistrations,
+            waitlistedRegistrations,
+            totalCapacity,
+            availableSeats: Math.max(0, totalCapacity - confirmedRegistrations),
+            checkedInParticipants,
+            attendancePercentage:
+              confirmedRegistrations > 0 ? Math.round((checkedInParticipants / confirmedRegistrations) * 100) : 0,
+          },
+          registrationTrends,
+          eventComparison: events.map((ev) => ({
+            eventId: ev.id,
+            title: ev.title,
+            status: ev.status,
+            capacity: ev.capacity,
+            confirmed: ev.confirmedCount,
+            waitlisted: ev.waitlistCount,
+            checkedIn: ev.checkedInCount,
+            attendanceRate: ev.confirmedCount > 0 ? Math.round((ev.checkedInCount / ev.confirmedCount) * 100) : 0,
+            healthScore: ev.healthScore!,
+          })),
+        },
+      });
+      return;
+    }
+
     const rows = includeDemo
       ? (db
           .prepare(
@@ -2722,6 +3293,75 @@ app.get('/api/organiser/analytics', requireAuth, requireRole('organiser'), (req:
 app.get('/api/organiser/events/:id/analytics', requireAuth, requireRole('organiser'), async (req: AuthenticatedRequest, res) => {
   try {
     const eventId = req.params.id;
+    const sbEvent = req.supabaseAccessToken
+      ? await fetchSingleEventFromSupabase(eventId, req.supabaseAccessToken)
+      : null;
+
+    if (sbEvent) {
+      if (sbEvent.organiserId !== req.user!.id) {
+        res.status(404).json({ error: 'Event not found or access denied.' });
+        return;
+      }
+      const [sbCountsMap, sbRegs] = await Promise.all([
+        fetchEventRegistrationCountsFromSupabase(req.supabaseAccessToken),
+        fetchEventRegistrationsForOrganiserFromSupabase(req.supabaseAccessToken!, eventId),
+      ]);
+
+      const event = applySupabaseCountsToEvent(
+        sbEvent,
+        sbEvent.schedule?.length || 0,
+        { confirmedCount: 0, waitlistCount: 0, checkedInCount: 0 },
+        sbCountsMap?.get(eventId),
+      );
+
+      let cancelled = 0;
+      const trendMap = new Map<string, { confirmed: number; waitlisted: number }>();
+      const hourMap = new Map<string, number>();
+
+      for (const r of sbRegs) {
+        if (r.status === 'cancelled') {
+          cancelled++;
+          continue;
+        }
+        const dateKey = (r.registeredAt || '').slice(0, 10);
+        if (dateKey) {
+          const b = trendMap.get(dateKey) || { confirmed: 0, waitlisted: 0 };
+          if (r.status === 'confirmed') b.confirmed++;
+          if (r.status === 'waitlisted') b.waitlisted++;
+          trendMap.set(dateKey, b);
+        }
+        if (r.checkedIn && r.checkedInAt) {
+          const hr = `${r.checkedInAt.slice(11, 13)}:00`;
+          hourMap.set(hr, (hourMap.get(hr) || 0) + 1);
+        }
+      }
+
+      res.json({
+        storage: 'supabase',
+        analytics: {
+          event,
+          totals: {
+            capacity: event.capacity,
+            confirmed: event.confirmedCount,
+            waitlisted: event.waitlistCount,
+            cancelled,
+            availableSeats: event.availableSeats,
+            checkedIn: event.checkedInCount,
+            attendancePercentage:
+              event.confirmedCount > 0 ? Math.round((event.checkedInCount / event.confirmedCount) * 100) : 0,
+          },
+          registrationTrends: Array.from(trendMap.entries())
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([date, b]) => ({ date, confirmed: b.confirmed, waitlisted: b.waitlisted })),
+          checkInTimeline: Array.from(hourMap.entries())
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([hour, count]) => ({ hour, count })),
+          healthScore: event.healthScore!,
+        },
+      });
+      return;
+    }
+
     const row = db
       .prepare(`${EVENT_SELECT_BASE} WHERE e.id = ? AND (e.organiser_id = ? OR COALESCE(e.is_demo, 0) = 1)`)
       .get(eventId, req.user!.id) as unknown as EventRow | undefined;
@@ -2800,8 +3440,23 @@ app.get('/api/organiser/events/:id/analytics', requireAuth, requireRole('organis
 // Personalised Agenda, Lost & Found, Budget Tracker, Certificate Verification/Issuance)
 registerExpansionRoutes(app);
 
-app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, status: 'healthy' });
+app.get('/api/health', async (req, res) => {
+  const diag = getServerSupabaseDiagnostics();
+  const base = {
+    ok: true,
+    status: 'healthy',
+    runtime: process.env.VERCEL ? 'vercel' : 'node',
+    persistence: diag.configured ? 'supabase_postgresql' : 'local_sqlite_dev',
+    supabase: diag,
+  };
+
+  if (req.query.check === 'supabase') {
+    const connectivity = await checkSupabaseConnectivity();
+    res.json({ ...base, connectivity });
+    return;
+  }
+
+  res.json(base);
 });
 
 app.all('/api/*', (_req, res) => {

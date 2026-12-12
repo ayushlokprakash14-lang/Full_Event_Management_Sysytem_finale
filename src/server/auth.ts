@@ -10,6 +10,25 @@ const SESSION_TTL_DAYS = 7;
 const supabaseTokenCache = new Map<string, { user: UserProfile; expiresAt: number }>();
 const SUPABASE_TOKEN_CACHE_TTL_MS = 60_000;
 
+export type ServerSupabaseKeyFormat =
+  | 'jwt_anon'
+  | 'publishable'
+  | 'secret_rejected'
+  | 'invalid_format'
+  | 'missing';
+
+export interface ServerSupabaseDiagnostics {
+  configured: boolean;
+  hasUrl: boolean;
+  urlValid: boolean;
+  urlHost: string | null;
+  urlSource: 'SUPABASE_URL' | 'VITE_SUPABASE_URL' | 'missing';
+  hasAnonKey: boolean;
+  keyFormat: ServerSupabaseKeyFormat;
+  keySource: 'SUPABASE_ANON_KEY' | 'VITE_SUPABASE_ANON_KEY' | 'missing';
+  configError: string | null;
+}
+
 export function cleanServerEnv(value: string | undefined): string {
   if (!value) return '';
   let cleaned = value.trim();
@@ -22,16 +41,120 @@ export function cleanServerEnv(value: string | undefined): string {
   return cleaned;
 }
 
+function decodeJwtRole(token: string): string | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const parsed = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as { role?: unknown };
+    return typeof parsed.role === 'string' ? parsed.role : null;
+  } catch {
+    return null;
+  }
+}
+
+function classifyServerKey(key: string): { valid: boolean; format: ServerSupabaseKeyFormat; error?: string } {
+  if (!key) return { valid: false, format: 'missing' };
+  if (/\s/.test(key)) {
+    return { valid: false, format: 'invalid_format', error: 'Supabase anon key contains whitespace.' };
+  }
+  if (key.startsWith('sb_secret_')) {
+    return {
+      valid: false,
+      format: 'secret_rejected',
+      error: 'Secret key (sb_secret_*) is not permitted as VITE_SUPABASE_ANON_KEY / SUPABASE_ANON_KEY.',
+    };
+  }
+  if (key.startsWith('sb_publishable_')) {
+    return key.length >= 24
+      ? { valid: true, format: 'publishable' }
+      : { valid: false, format: 'invalid_format', error: 'Supabase publishable key appears truncated.' };
+  }
+  if (key.startsWith('eyJ') && key.split('.').length === 3) {
+    const role = decodeJwtRole(key);
+    if (role === 'service_role') {
+      return {
+        valid: false,
+        format: 'secret_rejected',
+        error: 'service_role JWT is not permitted as VITE_SUPABASE_ANON_KEY / SUPABASE_ANON_KEY.',
+      };
+    }
+    return { valid: true, format: 'jwt_anon' };
+  }
+  return { valid: false, format: 'invalid_format', error: 'Supabase anon key does not match a valid public key format.' };
+}
+
+export function getServerSupabaseDiagnostics(): ServerSupabaseDiagnostics {
+  const envUrl = cleanServerEnv(process.env.SUPABASE_URL);
+  const viteUrl = cleanServerEnv(process.env.VITE_SUPABASE_URL);
+  const rawUrl = (envUrl || viteUrl).replace(/\/+$/, '');
+  const urlSource: ServerSupabaseDiagnostics['urlSource'] = envUrl
+    ? 'SUPABASE_URL'
+    : viteUrl
+      ? 'VITE_SUPABASE_URL'
+      : 'missing';
+
+  const envKey = cleanServerEnv(process.env.SUPABASE_ANON_KEY);
+  const viteKey = cleanServerEnv(process.env.VITE_SUPABASE_ANON_KEY);
+  const rawKey = envKey || viteKey;
+  const keySource: ServerSupabaseDiagnostics['keySource'] = envKey
+    ? 'SUPABASE_ANON_KEY'
+    : viteKey
+      ? 'VITE_SUPABASE_ANON_KEY'
+      : 'missing';
+
+  let urlValid = false;
+  let urlHost: string | null = null;
+  let urlError: string | null = null;
+
+  if (rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        urlError = 'Supabase URL must start with https://.';
+      } else if (
+        parsed.hostname === 'supabase.com' ||
+        parsed.hostname === 'app.supabase.com' ||
+        parsed.pathname.includes('/dashboard')
+      ) {
+        urlError = 'Supabase URL points to the Dashboard instead of the Project API URL.';
+        urlHost = parsed.host;
+      } else {
+        urlValid = true;
+        urlHost = parsed.host;
+      }
+    } catch {
+      urlError = 'Supabase URL is not a valid URL.';
+    }
+  }
+
+  const keyInfo = classifyServerKey(rawKey);
+  const configError =
+    urlError ||
+    keyInfo.error ||
+    (!rawUrl && rawKey ? 'VITE_SUPABASE_URL is missing.' : rawUrl && !rawKey ? 'VITE_SUPABASE_ANON_KEY is missing.' : null);
+
+  return {
+    configured: Boolean(urlValid && keyInfo.valid && !configError),
+    hasUrl: Boolean(rawUrl),
+    urlValid,
+    urlHost,
+    urlSource,
+    hasAnonKey: Boolean(rawKey),
+    keyFormat: keyInfo.format,
+    keySource,
+    configError,
+  };
+}
+
 export function getServerSupabaseConfig(): { url: string; anonKey: string } | null {
+  const diag = getServerSupabaseDiagnostics();
+  if (!diag.configured) return null;
   const rawUrl = cleanServerEnv(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL).replace(/\/+$/, '');
   const anonKey = cleanServerEnv(process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY);
-  if (!rawUrl || !anonKey) return null;
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    if (parsed.hostname === 'supabase.com' || parsed.hostname === 'app.supabase.com' || parsed.pathname.includes('/dashboard')) {
-      return null;
-    }
     return { url: parsed.origin, anonKey };
   } catch {
     return null;
@@ -117,6 +240,11 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
 }
 
 function resolveUserFromLocalSession(token: string): UserProfile | null {
+  // Never trust ephemeral SQLite sessions on Vercel when Supabase is configured
+  if (process.env.VERCEL && getServerSupabaseConfig()) {
+    return null;
+  }
+
   const tokenHash = hashToken(token);
   const row = db
     .prepare(
@@ -150,6 +278,95 @@ function resolveUserFromLocalSession(token: string): UserProfile | null {
     role: row.role,
     organization: row.organization,
     createdAt: row.created_at,
+  };
+}
+
+/**
+ * Resolves the authoritative user profile from Supabase PostgreSQL `public.profiles`
+ * using the authenticated user's own JWT (RLS enforces `auth.uid() = id`).
+ * Auto-provisions the profile row in Supabase if the auth trigger hasn't created it yet.
+ */
+async function syncSupabaseProfileRow(
+  cfg: { url: string; anonKey: string },
+  token: string,
+  fallback: {
+    id: string;
+    email: string;
+    fullName: string;
+    role: UserRole;
+    organization: string | null;
+    emailConfirmed: boolean;
+    createdAt: string;
+  },
+): Promise<UserProfile> {
+  try {
+    const profileRes = await fetch(
+      `${cfg.url}/rest/v1/profiles?select=id,email,full_name,role,organization,created_at&id=eq.${encodeURIComponent(fallback.id)}&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: cfg.anonKey,
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      },
+    );
+
+    if (profileRes.ok) {
+      const rows = (await profileRes.json()) as {
+        id: string;
+        email: string;
+        full_name: string;
+        role: string;
+        organization: string | null;
+        created_at: string;
+      }[];
+
+      if (Array.isArray(rows) && rows[0]) {
+        const p = rows[0];
+        return {
+          id: p.id,
+          email: p.email || fallback.email,
+          fullName: p.full_name || fallback.fullName,
+          role: p.role === 'organiser' ? 'organiser' : 'participant',
+          organization: p.organization ?? null,
+          emailConfirmed: fallback.emailConfirmed,
+          createdAt: p.created_at || fallback.createdAt,
+        };
+      }
+
+      // Row missing — attempt RLS-protected self-provisioning (auth.uid() = id)
+      await fetch(`${cfg.url}/rest/v1/profiles?on_conflict=id`, {
+        method: 'POST',
+        headers: {
+          apikey: cfg.anonKey,
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify({
+          id: fallback.id,
+          email: fallback.email,
+          full_name: fallback.fullName,
+          role: fallback.role,
+          organization: fallback.organization,
+        }),
+        signal: AbortSignal.timeout(6000),
+      }).catch(() => undefined);
+    }
+  } catch {
+    // Fall back safely to verified Supabase Auth JWT user_metadata
+  }
+
+  return {
+    id: fallback.id,
+    email: fallback.email,
+    fullName: fallback.fullName,
+    role: fallback.role,
+    organization: fallback.organization,
+    emailConfirmed: fallback.emailConfirmed,
+    createdAt: fallback.createdAt,
   };
 }
 
@@ -198,58 +415,31 @@ async function resolveUserFromSupabaseJwt(token: string): Promise<UserProfile | 
       role === 'organiser' && typeof sbUser.user_metadata?.organization === 'string'
         ? sbUser.user_metadata.organization.trim() || null
         : null;
+    const createdAt = sbUser.created_at || new Date().toISOString();
 
-    // Ensure a matching local profile row exists so event/registration foreign keys work seamlessly
-    const existingById = db
-      .prepare('SELECT id, email, full_name, role, organization, created_at FROM profiles WHERE id = ?')
-      .get(sbUser.id) as
-      | { id: string; email: string; full_name: string; role: UserRole; organization: string | null; created_at: string }
-      | undefined;
+    const profile = await syncSupabaseProfileRow(cfg, token, {
+      id: sbUser.id,
+      email,
+      fullName,
+      role,
+      organization,
+      emailConfirmed: Boolean(sbUser.email_confirmed_at),
+      createdAt,
+    });
 
-    let profile: UserProfile;
-    if (existingById) {
-      profile = {
-        id: existingById.id,
-        email: existingById.email,
-        fullName: existingById.full_name,
-        role: existingById.role,
-        organization: existingById.organization,
-        emailConfirmed: Boolean(sbUser.email_confirmed_at),
-        createdAt: existingById.created_at,
-      };
-    } else {
-      const existingByEmail = db
-        .prepare('SELECT id, email, full_name, role, organization, created_at FROM profiles WHERE lower(email) = ?')
-        .get(email) as
-        | { id: string; email: string; full_name: string; role: UserRole; organization: string | null; created_at: string }
-        | undefined;
-
-      if (existingByEmail) {
-        profile = {
-          id: existingByEmail.id,
-          email: existingByEmail.email,
-          fullName: existingByEmail.full_name,
-          role: existingByEmail.role,
-          organization: existingByEmail.organization,
-          emailConfirmed: Boolean(sbUser.email_confirmed_at),
-          createdAt: existingByEmail.created_at,
-        };
-      } else {
-        const createdAt = sbUser.created_at || new Date().toISOString();
+    // Keep a non-authoritative local shadow profile in local dev only (never used as source of truth)
+    if (!process.env.VERCEL) {
+      try {
         db.prepare(
           `INSERT INTO profiles (id, email, password_hash, full_name, role, organization, is_demo, email_confirmed, created_at)
-           VALUES (?, ?, '!supabase', ?, ?, ?, 0, 1, ?)`,
-        ).run(sbUser.id, email, fullName, role, organization, createdAt);
-
-        profile = {
-          id: sbUser.id,
-          email,
-          fullName,
-          role,
-          organization,
-          emailConfirmed: Boolean(sbUser.email_confirmed_at),
-          createdAt,
-        };
+           VALUES (?, ?, '!supabase', ?, ?, ?, 0, 1, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             full_name = excluded.full_name,
+             role = excluded.role,
+             organization = excluded.organization`,
+        ).run(profile.id, profile.email, profile.fullName, profile.role, profile.organization, profile.createdAt);
+      } catch {
+        // Ignore shadow conflict if email existed locally in dev
       }
     }
 
@@ -264,10 +454,13 @@ async function resolveUserFromSupabaseJwt(token: string): Promise<UserProfile | 
 }
 
 async function resolveUserFromToken(token: string): Promise<{ user: UserProfile; isSupabase: boolean } | null> {
+  // Always try Supabase Auth JWT verification first when token looks like a JWT
+  if (token.split('.').length === 3) {
+    const sb = await resolveUserFromSupabaseJwt(token);
+    if (sb) return { user: sb, isSupabase: true };
+  }
   const local = resolveUserFromLocalSession(token);
   if (local) return { user: local, isSupabase: false };
-  const sb = await resolveUserFromSupabaseJwt(token);
-  if (sb) return { user: sb, isSupabase: true };
   return null;
 }
 

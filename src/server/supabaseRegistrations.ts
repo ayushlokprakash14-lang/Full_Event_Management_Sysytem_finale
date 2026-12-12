@@ -67,7 +67,7 @@ function classifySupabaseError(status: number, rawPayload: unknown): SupabaseReg
     (pgCode === '42501' && lower.includes('permission denied'))
   ) {
     return new SupabaseRegistrationError(
-      'Persistent registration storage is not initialized in Supabase yet. Run supabase/migrations/004_persistent_registrations_and_rls.sql in your Supabase SQL Editor.',
+      'Persistent Supabase storage is not initialized yet. Run supabase/migrations/005_unified_production_persistence.sql in your Supabase SQL Editor.',
       503,
       'MIGRATION_REQUIRED',
     );
@@ -334,7 +334,7 @@ export async function checkinRegistrationInSupabase(
   eventId: string,
   qrOrCode: string,
 ): Promise<{
-  status: 'valid' | 'duplicate' | 'invalid';
+  status: 'valid' | 'duplicate' | 'wrong_event' | 'not_confirmed' | 'not_found' | 'invalid';
   message: string;
   checkedInAt?: string | null;
   registration?: RegistrationItem;
@@ -356,7 +356,7 @@ export async function checkinRegistrationInSupabase(
   }
 
   const payload = (res.data && typeof res.data === 'object' ? res.data : {}) as {
-    status?: 'valid' | 'duplicate' | 'invalid';
+    status?: 'valid' | 'duplicate' | 'wrong_event' | 'not_confirmed' | 'not_found' | 'invalid';
     message?: string;
     checked_in_at?: string | null;
     registration?: SupabasePersistentRegistrationRow;
