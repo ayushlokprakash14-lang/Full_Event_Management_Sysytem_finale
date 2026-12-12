@@ -1,6 +1,7 @@
 export type UserRole = 'participant' | 'organiser';
 
 export type EventStatus = 'draft' | 'published' | 'completed' | 'cancelled';
+export type EventMode = 'offline' | 'online' | 'hybrid';
 
 export type RegistrationStatus = 'confirmed' | 'waitlisted' | 'cancelled';
 
@@ -12,6 +13,11 @@ export interface UserProfile {
   fullName: string;
   role: UserRole;
   organization: string | null;
+  bio?: string;
+  interests?: string[];
+  avatarUrl?: string | null;
+  isDemo?: boolean;
+  emailConfirmed?: boolean;
   createdAt: string;
 }
 
@@ -47,9 +53,15 @@ export interface EventItem {
   imageUrl: string | null;
   venue: string;
   eventDate: string;
+  endDate?: string | null;
   registrationDeadline: string;
   capacity: number;
   category: string;
+  eventMode?: EventMode;
+  entryFee?: number;
+  currency?: string;
+  tags?: string[];
+  isDemo?: boolean;
   status: EventStatus;
   confirmedCount: number;
   waitlistCount: number;
@@ -258,6 +270,7 @@ export interface NetworkingPeer {
   interests: string[];
   company: string;
   roleTitle: string;
+  isDemo?: boolean;
   sharedEvents: { id: string; title: string }[];
   connectionStatus: 'none' | 'pending_sent' | 'pending_received' | 'accepted' | 'declined';
   connectionId?: string;

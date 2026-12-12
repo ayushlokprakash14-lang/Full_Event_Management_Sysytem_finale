@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import { ApiError, apiRequest, formatEventDateTime } from '../lib/api';
+import { ApiError, apiRequest, formatEventDateTime, formatEventFee, getEventPhase } from '../lib/api';
 import { EventImage } from '../components/EventImage';
 import { QrPassModal } from '../components/QrPassModal';
 import type { AgendaBookmark, EventItem, RegistrationItem, ScheduleItem } from '../types';
@@ -255,17 +255,44 @@ export function EventDetailPage() {
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                 <span className="text-indigo-400 font-medium">{event.category}</span>
                 <span aria-hidden="true">·</span>
-                <span className="capitalize">{event.status}</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  Organised by {event.organiserName}
-                  {event.organiserOrganization ? ` (${event.organiserOrganization})` : ''}
+                <span
+                  className={
+                    getEventPhase(event) === 'ongoing'
+                      ? 'text-emerald-400 font-medium capitalize'
+                      : 'capitalize'
+                  }
+                >
+                  {getEventPhase(event)}
                 </span>
+                <span aria-hidden="true">·</span>
+                <span className="capitalize">
+                  {event.eventMode === 'offline' ? 'In-Person' : event.eventMode || 'In-Person'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="text-slate-200 font-medium">
+                  {formatEventFee(event.entryFee, event.currency)}
+                </span>
+                {event.isDemo && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-amber-300/90 font-medium">Demo Showcase Event</span>
+                  </>
+                )}
               </div>
               <h1 className="text-3xl sm:text-4xl font-display font-bold text-white tracking-tight headline-balance">
                 {event.title}
               </h1>
+              <p className="text-xs text-slate-400">
+                Organised by <span className="text-slate-200">{event.organiserName}</span>
+                {event.organiserOrganization ? ` · ${event.organiserOrganization}` : ''}
+              </p>
               <p className="text-base text-slate-300 leading-relaxed whitespace-pre-line pt-2">{event.description}</p>
+              {event.tags && event.tags.length > 0 && (
+                <p className="text-xs text-slate-400 pt-1">
+                  <span className="text-slate-500">Topics:</span>{' '}
+                  <span className="text-indigo-300">{event.tags.join(' · ')}</span>
+                </p>
+              )}
             </div>
 
             {/* Chronological Interactive Event Timeline */}
@@ -349,6 +376,11 @@ export function EventDetailPage() {
                   <p className="font-medium text-slate-100 tabular-nums mt-0.5">
                     {formatEventDateTime(event.eventDate)}
                   </p>
+                  {event.endDate && (
+                    <p className="text-xs text-slate-400 tabular-nums mt-0.5">
+                      Ends {formatEventDateTime(event.endDate)}
+                    </p>
+                  )}
                 </div>
               </div>
 

@@ -77,9 +77,15 @@ function sessionsOverlap(
   return startA < endB && startB < endA;
 }
 
-function verifyEventOwnership(eventId: string, organiserId: string) {
+function verifyEventOwnership(
+  eventId: string,
+  organiserId: string,
+  options?: { allowReadOnlyDemo?: boolean },
+) {
   const row = db
-    .prepare('SELECT id, organiser_id, title, venue, event_date, capacity, category, status FROM events WHERE id = ?')
+    .prepare(
+      'SELECT id, organiser_id, title, venue, event_date, capacity, category, status, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?',
+    )
     .get(eventId) as
     | {
         id: string;
@@ -90,10 +96,13 @@ function verifyEventOwnership(eventId: string, organiserId: string) {
         capacity: number;
         category: string;
         status: EventStatus;
+        is_demo: number;
       }
     | undefined;
-  if (!row || row.organiser_id !== organiserId) return null;
-  return row;
+  if (!row) return null;
+  if (row.organiser_id === organiserId) return row;
+  if (options?.allowReadOnlyDemo && Boolean(row.is_demo)) return row;
+  return null;
 }
 
 export function registerExpansionRoutes(app: Express): void {
@@ -106,7 +115,7 @@ export function registerExpansionRoutes(app: Express): void {
     requireRole('organiser'),
     (req: AuthenticatedRequest, res) => {
       try {
-        const event = verifyEventOwnership(req.params.id, req.user!.id);
+        const event = verifyEventOwnership(req.params.id, req.user!.id, { allowReadOnlyDemo: true });
         if (!event) {
           res.status(404).json({ error: 'Event not found or access denied.' });
           return;
@@ -134,7 +143,7 @@ export function registerExpansionRoutes(app: Express): void {
         const checkedIn = Number(regStats.checked_in || 0);
         const cancelled = Number(regStats.cancelled || 0);
 
-        // Historical completed or past events by this organiser with at least 1 confirmed registration
+        // Historical completed or past events by this event's organiser with at least 1 confirmed registration
         const historicalRows = db
           .prepare(
             `SELECT
@@ -146,7 +155,7 @@ export function registerExpansionRoutes(app: Express): void {
                AND e.id <> ?
                AND (e.status = 'completed' OR e.event_date < strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`,
           )
-          .all(req.user!.id, event.id) as { id: string; confirmed: number; checked_in: number }[];
+          .all(event.organiser_id, event.id) as { id: string; confirmed: number; checked_in: number }[];
 
         const usableHistory = historicalRows.filter((h) => Number(h.confirmed) > 0);
         const historicalEventsUsed = usableHistory.length;
@@ -155,9 +164,15 @@ export function registerExpansionRoutes(app: Express): void {
         let baseRate = 72; // Transparent baseline for general events when historical data is insufficient
 
         const categoryBaselines: Record<string, number> = {
+          Technology: 76,
+          'College & University': 81,
+          'Education & Career': 74,
+          'Sports & Fitness': 84,
+          'Cultural & Entertainment': 83,
+          'Business & Entrepreneurship': 77,
+          'Social & Community': 71,
           Workshop: 78,
           Conference: 74,
-          Technology: 73,
           Design: 76,
           Business: 75,
           Community: 66,
@@ -452,7 +467,8 @@ export function registerExpansionRoutes(app: Express): void {
       // Exclude users blocked in either direction
       const rows = db
         .prepare(
-          `SELECT np.user_id, p.full_name, np.visibility, np.headline, np.bio, np.interests, np.company, np.role_title
+          `SELECT np.user_id, p.full_name, COALESCE(p.is_demo, 0) AS is_demo,
+                  np.visibility, np.headline, np.bio, np.interests, np.company, np.role_title
            FROM networking_profiles np
            INNER JOIN profiles p ON p.id = np.user_id
            WHERE np.user_id <> ?
@@ -468,6 +484,7 @@ export function registerExpansionRoutes(app: Express): void {
         .all(userId, userId, userId) as {
         user_id: string;
         full_name: string;
+        is_demo: number;
         visibility: NetworkingVisibility;
         headline: string;
         bio: string;
@@ -533,6 +550,7 @@ export function registerExpansionRoutes(app: Express): void {
           interests,
           company: r.company,
           roleTitle: r.role_title,
+          isDemo: Boolean(r.is_demo),
           sharedEvents,
           connectionStatus: conn?.status || 'none',
           connectionId: conn?.id,
@@ -927,7 +945,7 @@ export function registerExpansionRoutes(app: Express): void {
     requireRole('organiser'),
     (req: AuthenticatedRequest, res) => {
       try {
-        const event = verifyEventOwnership(req.params.id, req.user!.id);
+        const event = verifyEventOwnership(req.params.id, req.user!.id, { allowReadOnlyDemo: true });
         if (!event) {
           res.status(404).json({ error: 'Event not found or access denied.' });
           return;
@@ -935,7 +953,7 @@ export function registerExpansionRoutes(app: Express): void {
 
         const orgProfile = db
           .prepare('SELECT full_name, organization FROM profiles WHERE id = ?')
-          .get(req.user!.id) as { full_name: string; organization: string | null };
+          .get(event.organiser_id) as { full_name: string; organization: string | null };
 
         const regCounts = db
           .prepare(
@@ -1359,7 +1377,8 @@ export function registerExpansionRoutes(app: Express): void {
   app.get('/api/organiser/lost-found', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
     try {
       const eventId = typeof req.query.eventId === 'string' ? req.query.eventId.trim() : '';
-      const conditions = ['e.organiser_id = ?'];
+      const includeDemo = req.query.includeDemo === 'true';
+      const conditions = [includeDemo ? '(e.organiser_id = ? OR COALESCE(e.is_demo, 0) = 1)' : 'e.organiser_id = ?'];
       const params: string[] = [req.user!.id];
       if (eventId && eventId !== 'all') {
         conditions.push('l.event_id = ?');
@@ -1487,7 +1506,7 @@ export function registerExpansionRoutes(app: Express): void {
   // ==========================================================================
   app.get('/api/organiser/events/:id/budget', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
     try {
-      const event = verifyEventOwnership(req.params.id, req.user!.id);
+      const event = verifyEventOwnership(req.params.id, req.user!.id, { allowReadOnlyDemo: true });
       if (!event) {
         res.status(404).json({ error: 'Event not found or access denied.' });
         return;
@@ -1670,7 +1689,7 @@ export function registerExpansionRoutes(app: Express): void {
     requireRole('organiser'),
     (req: AuthenticatedRequest, res) => {
       try {
-        const event = verifyEventOwnership(req.params.id, req.user!.id);
+        const event = verifyEventOwnership(req.params.id, req.user!.id, { allowReadOnlyDemo: true });
         if (!event) {
           res.status(404).json({ error: 'Event not found or access denied.' });
           return;

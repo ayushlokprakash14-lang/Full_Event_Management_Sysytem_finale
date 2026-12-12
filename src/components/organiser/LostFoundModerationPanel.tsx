@@ -6,9 +6,10 @@ import type { EventItem, LostFoundItem, LostFoundStatus } from '../../types';
 
 interface LostFoundModerationPanelProps {
   events: EventItem[];
+  includeDemo?: boolean;
 }
 
-export function LostFoundModerationPanel({ events }: LostFoundModerationPanelProps) {
+export function LostFoundModerationPanel({ events, includeDemo = false }: LostFoundModerationPanelProps) {
   const { notify } = useToast();
   const [items, setItems] = useState<LostFoundItem[]>([]);
   const [filterEventId, setFilterEventId] = useState('all');
@@ -19,7 +20,7 @@ export function LostFoundModerationPanel({ events }: LostFoundModerationPanelPro
   const loadItems = useCallback(async () => {
     try {
       const res = await apiRequest<{ items: LostFoundItem[] }>(
-        `/api/organiser/lost-found?eventId=${encodeURIComponent(filterEventId)}`,
+        `/api/organiser/lost-found?eventId=${encodeURIComponent(filterEventId)}${includeDemo ? '&includeDemo=true' : ''}`,
       );
       setItems(res.items);
       setNotesById((prev) => {
@@ -34,7 +35,7 @@ export function LostFoundModerationPanel({ events }: LostFoundModerationPanelPro
     } finally {
       setLoading(false);
     }
-  }, [filterEventId, notify]);
+  }, [filterEventId, includeDemo, notify]);
 
   useEffect(() => {
     void loadItems();

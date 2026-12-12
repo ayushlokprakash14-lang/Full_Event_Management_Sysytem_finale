@@ -62,6 +62,7 @@ export function OrganiserDashboard() {
 
   const [showEventModal, setShowEventModal] = useState(false);
   const [editingEvent, setEditingEvent] = useState<EventItem | null>(null);
+  const [includeDemo, setIncludeDemo] = useState(true);
 
   // Announcement composer state
   const [annEventId, setAnnEventId] = useState('');
@@ -73,7 +74,7 @@ export function OrganiserDashboard() {
   const loadEventsAndAnnouncements = useCallback(async () => {
     try {
       const [evRes, annRes] = await Promise.all([
-        apiRequest<{ events: EventItem[] }>('/api/organiser/events'),
+        apiRequest<{ events: EventItem[] }>(`/api/organiser/events${includeDemo ? '?includeDemo=true' : ''}`),
         apiRequest<{ announcements: AnnouncementItem[] }>('/api/organiser/announcements'),
       ]);
       setEvents(evRes.events);
@@ -83,16 +84,17 @@ export function OrganiserDashboard() {
         if (prev && evRes.events.some((e) => e.id === prev)) return prev;
         return evRes.events[0]?.id || '';
       });
+      const ownEvents = evRes.events.filter((e) => !e.isDemo);
       setAnnEventId((prev) => {
-        if (prev && evRes.events.some((e) => e.id === prev)) return prev;
-        return evRes.events[0]?.id || '';
+        if (prev && ownEvents.some((e) => e.id === prev)) return prev;
+        return ownEvents[0]?.id || '';
       });
     } catch (err) {
       notify('error', 'Failed to load workspace', err instanceof ApiError ? err.message : 'Please try again.');
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [notify, includeDemo]);
 
   const loadAttendees = useCallback(async (eventId: string) => {
     if (!eventId) {
@@ -249,17 +251,28 @@ export function OrganiserDashboard() {
       activeTab={activeTab}
       onSelectTab={(id) => setActiveTab(id as OrganiserTab)}
       headerAction={
-        <button
-          type="button"
-          onClick={() => {
-            setEditingEvent(null);
-            setShowEventModal(true);
-          }}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          Create Event
-        </button>
+        <div className="flex items-center gap-3">
+          <label className="hidden md:inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={includeDemo}
+              onChange={(e) => setIncludeDemo(e.target.checked)}
+              className="accent-indigo-600 rounded"
+            />
+            <span>Demo Showcase (Read-Only)</span>
+          </label>
+          <button
+            type="button"
+            onClick={() => {
+              setEditingEvent(null);
+              setShowEventModal(true);
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            Create Event
+          </button>
+        </div>
       }
     >
       {/* TAB 1: EVENT MANAGEMENT */}
@@ -305,7 +318,7 @@ export function OrganiserDashboard() {
                     </div>
                     <div className="p-5 flex-1 min-w-0 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`font-semibold capitalize ${
                               ev.status === 'published'
@@ -323,6 +336,12 @@ export function OrganiserDashboard() {
                           <span className="text-slate-400">{ev.category}</span>
                           <span className="text-slate-600" aria-hidden="true">·</span>
                           <span className="text-slate-400 tabular-nums">{formatEventDate(ev.eventDate)}</span>
+                          {ev.isDemo && (
+                            <>
+                              <span className="text-slate-600" aria-hidden="true">·</span>
+                              <span className="text-amber-300/90 font-medium">Demo (Read-Only)</span>
+                            </>
+                          )}
                         </div>
                         {ev.healthScore && (
                           <span className="font-mono text-xs text-slate-300 tabular-nums">
@@ -359,7 +378,7 @@ export function OrganiserDashboard() {
                   {/* Action footer */}
                   <div className="px-5 py-3.5 bg-[#090E1A] border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      {ev.status === 'draft' && (
+                      {!ev.isDemo && ev.status === 'draft' && (
                         <button
                           type="button"
                           onClick={() => void handleStatusChange(ev, 'published')}
@@ -368,7 +387,7 @@ export function OrganiserDashboard() {
                           Publish Event
                         </button>
                       )}
-                      {ev.status === 'published' && (
+                      {!ev.isDemo && ev.status === 'published' && (
                         <button
                           type="button"
                           onClick={() => {
@@ -391,17 +410,19 @@ export function OrganiserDashboard() {
                       >
                         Attendees
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingEvent(ev);
-                          setShowEventModal(true);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        Edit
-                      </button>
+                      {!ev.isDemo && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingEvent(ev);
+                            setShowEventModal(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          Edit
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -413,7 +434,7 @@ export function OrganiserDashboard() {
                         <ExternalLink className="w-3.5 h-3.5" />
                         View
                       </Link>
-                      {ev.status === 'published' && (
+                      {!ev.isDemo && ev.status === 'published' && (
                         <>
                           <button
                             type="button"
@@ -431,7 +452,7 @@ export function OrganiserDashboard() {
                           </button>
                         </>
                       )}
-                      {ev.status === 'draft' && (
+                      {!ev.isDemo && ev.status === 'draft' && (
                         <button
                           type="button"
                           onClick={() => void handleDeleteDraft(ev)}
@@ -613,7 +634,7 @@ export function OrganiserDashboard() {
       )}
 
       {/* TAB 4: LIVE ANALYTICS */}
-      {activeTab === 'analytics' && <AnalyticsPanel events={events} />}
+      {activeTab === 'analytics' && <AnalyticsPanel events={events} includeDemo={includeDemo} />}
 
       {/* TAB 5: NO-SHOW FORECAST */}
       {activeTab === 'noshow' && (
@@ -643,7 +664,7 @@ export function OrganiserDashboard() {
       )}
 
       {/* TAB 8: LOST & FOUND MODERATION */}
-      {activeTab === 'lost_found' && <LostFoundModerationPanel events={events} />}
+      {activeTab === 'lost_found' && <LostFoundModerationPanel events={events} includeDemo={includeDemo} />}
 
       {/* TAB 9: DIGITAL CERTIFICATES */}
       {activeTab === 'certificates' && (
@@ -668,8 +689,10 @@ export function OrganiserDashboard() {
               </p>
             </div>
 
-            {events.length === 0 ? (
-              <p className="text-sm text-slate-400">Create an event first before publishing announcements.</p>
+            {events.filter((ev) => !ev.isDemo).length === 0 ? (
+              <p className="text-sm text-slate-400">
+                Create one of your own events first to broadcast live announcements (demo showcase events are read-only).
+              </p>
             ) : (
               <>
                 <div>
@@ -682,11 +705,13 @@ export function OrganiserDashboard() {
                     onChange={(e) => setAnnEventId(e.target.value)}
                     className="w-full px-3.5 py-2.5 text-sm bg-[#070B14] border border-slate-800 rounded-lg text-white focus:outline-none focus:border-indigo-500"
                   >
-                    {events.map((ev) => (
-                      <option key={ev.id} value={ev.id}>
-                        {ev.title}
-                      </option>
-                    ))}
+                    {events
+                      .filter((ev) => !ev.isDemo)
+                      .map((ev) => (
+                        <option key={ev.id} value={ev.id}>
+                          {ev.title}
+                        </option>
+                      ))}
                   </select>
                 </div>
 

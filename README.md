@@ -41,22 +41,25 @@ JustEvent connects event participants and event organisers in a single, role-iso
 
 ---
 
-## Database Schema & Migrations
+## Database Schema, Demo Dataset & Migrations
 
-### SQLite (Active Runtime)
-Schema initialization and non-destructive column migrations run automatically on server boot via `src/server/db.ts`.
+### SQLite (Active Runtime & Instant Demo Seeding)
+Schema initialization, non-destructive column migrations (`src/server/db.ts`), and realistic demo data seeding (`src/server/seedDemoData.ts`) run automatically and idempotently on server boot:
+- **28 Realistic Sample Events** across 7 categories (`Technology`, `College & University`, `Education & Career`, `Sports & Fitness`, `Cultural & Entertainment`, `Business & Entrepreneurship`, `Social & Community`), covering upcoming, ongoing, and completed events, free & paid pricing examples, online/offline/hybrid formats, single-day & multi-day schedules, available seats, fully booked events, and active waitlists.
+- **17 Clearly Marked Demo Profiles** (5 demo organisers + 12 demo participants) with non-impersonable locked accounts (`is_demo = 1`), networking bios/interests, sessions, announcements, Lost & Found items, budgets & itemized expenses, post-event feedback ratings, and verifiable digital certificates (including `JE-CERT-DEMO2026` at `/verify/JE-CERT-DEMO2026`).
 
 ### Supabase PostgreSQL Migrations
+Run these SQL files in order inside the Supabase SQL Editor when connecting to a live Supabase project:
 1. Base platform tables & RLS policies: `supabase/schema.sql`
 2. Feature expansion tables, indexes, strict RLS policies, and `verify_certificate` RPC: `supabase/migrations/002_feature_expansion.sql`
+3. Auth profile auto-provisioning trigger (`handle_new_user`), profile `INSERT` RLS policy, rich event metadata columns, and RLS-safe read-only `demo_profiles` table: `supabase/migrations/003_demo_data_and_auth_hardening.sql`
 
-New tables introduced in migration `002_feature_expansion.sql`:
-- `networking_profiles`, `networking_blocks`, `networking_reports`, `networking_connections`
-- `event_feedback`
-- `schedule_bookmarks`
-- `lost_found_items`
-- `event_budgets`, `event_expenses`
-- Column additions: `event_schedule.location`, `certificates.{template, status, issued_by, revoked_at, revoked_reason}`
+### Supabase Authentication Setup Checklist
+When deploying with `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`:
+1. In **Supabase Dashboard → Authentication → URL Configuration**:
+   - Set **Site URL** to your deployed domain (e.g. `https://your-app.vercel.app`).
+   - Add **Redirect URLs**: `https://your-app.vercel.app/auth/callback` and `http://localhost:3000/auth/callback`.
+2. Ensure **Email provider** is enabled and migration `003_demo_data_and_auth_hardening.sql` has been applied so confirmed users automatically get a `public.profiles` record.
 
 ---
 
@@ -73,6 +76,8 @@ npm run dev
 npm run build
 npm run lint
 
-# Run automated end-to-end & security test suite (while server is running on port 3000)
+# Run automated test suites (while server is running on port 3000)
 node tests/expansion.test.mjs
+node tests/auth_and_demo.test.mjs
 ```
+

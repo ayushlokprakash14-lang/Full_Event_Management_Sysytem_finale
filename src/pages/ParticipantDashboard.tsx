@@ -26,7 +26,9 @@ import {
   EVENT_CATEGORIES,
   formatEventDate,
   formatEventDateTime,
+  formatEventFee,
   formatRelativeTime,
+  getEventPhase,
 } from '../lib/api';
 import { DashboardLayout, type SidebarNavItem } from '../components/DashboardLayout';
 import { EventImage } from '../components/EventImage';
@@ -62,6 +64,8 @@ export function ParticipantDashboard() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
+  const [selectedPhase, setSelectedPhase] = useState<'all' | 'upcoming' | 'ongoing' | 'completed'>('all');
+  const [selectedMode, setSelectedMode] = useState<'all' | 'offline' | 'online' | 'hybrid'>('all');
   const [busyEventId, setBusyEventId] = useState<string | null>(null);
   const [activePassReg, setActivePassReg] = useState<RegistrationItem | null>(null);
   const [activeCertificate, setActiveCertificate] = useState<CertificateItem | null>(null);
@@ -97,14 +101,18 @@ export function ParticipantDashboard() {
     const q = searchQuery.trim().toLowerCase();
     return events.filter((ev) => {
       if (selectedCategory !== 'All' && ev.category !== selectedCategory) return false;
+      if (selectedPhase !== 'all' && getEventPhase(ev) !== selectedPhase) return false;
+      if (selectedMode !== 'all' && (ev.eventMode || 'offline') !== selectedMode) return false;
       if (!q) return true;
       return (
         ev.title.toLowerCase().includes(q) ||
         ev.description.toLowerCase().includes(q) ||
-        ev.venue.toLowerCase().includes(q)
+        ev.venue.toLowerCase().includes(q) ||
+        ev.organiserName.toLowerCase().includes(q) ||
+        (ev.tags || []).some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [events, searchQuery, selectedCategory]);
+  }, [events, searchQuery, selectedCategory, selectedPhase, selectedMode]);
 
   const activeRegistrations = useMemo(
     () => registrations.filter((r) => r.status !== 'cancelled'),
@@ -243,16 +251,54 @@ export function ParticipantDashboard() {
       {/* TAB 1: DISCOVER EVENTS */}
       {activeTab === 'discover' && (
         <div className="space-y-6">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search events by title, venue, or topic..."
-                className="w-full pl-10 pr-4 py-2.5 text-sm bg-[#0D1322] border border-slate-800 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 transition-colors"
-              />
+          <div className="space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search events by title, tag, organiser, or venue..."
+                  className="w-full pl-10 pr-4 py-2.5 text-sm bg-[#0D1322] border border-slate-800 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 transition-colors"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 p-1 bg-[#0D1322] border border-slate-800 rounded-lg">
+                  {(
+                    [
+                      ['all', 'All Dates'],
+                      ['upcoming', 'Upcoming'],
+                      ['ongoing', 'Ongoing'],
+                      ['completed', 'Completed'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setSelectedPhase(val)}
+                      className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        selectedPhase === val ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-100'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  aria-label="Filter by event format"
+                  value={selectedMode}
+                  onChange={(e) => setSelectedMode(e.target.value as 'all' | 'offline' | 'online' | 'hybrid')}
+                  className="px-3 py-2 text-xs bg-[#0D1322] border border-slate-800 rounded-lg text-slate-200 focus:outline-none focus:border-indigo-500"
+                >
+                  <option value="all">All Formats</option>
+                  <option value="offline">In-Person</option>
+                  <option value="online">Online</option>
+                  <option value="hybrid">Hybrid</option>
+                </select>
+              </div>
             </div>
 
             <div className="flex items-center gap-1 p-1 bg-[#0D1322] border border-slate-800 rounded-lg overflow-x-auto">
@@ -282,7 +328,7 @@ export function ParticipantDashboard() {
           ) : filteredEvents.length === 0 ? (
             <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-12 text-center space-y-2">
               <p className="text-base font-medium text-white">No matching events found</p>
-              <p className="text-sm text-slate-400">Try clearing your search query or selecting another category.</p>
+              <p className="text-sm text-slate-400">Try clearing your search query or adjusting the category or date filter.</p>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
@@ -290,6 +336,7 @@ export function ParticipantDashboard() {
                 const reg = ev.myRegistration;
                 const deadlinePassed = new Date(ev.registrationDeadline).getTime() < Date.now();
                 const isPublished = ev.status === 'published';
+                const phase = getEventPhase(ev);
 
                 return (
                   <article
@@ -306,14 +353,28 @@ export function ParticipantDashboard() {
 
                     <div className="p-5 flex-1 flex flex-col justify-between gap-4">
                       <div>
-                        <div className="flex items-center gap-2 text-xs text-slate-400">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
                           <span className="text-indigo-400 font-medium">{ev.category}</span>
                           <span aria-hidden="true">·</span>
                           <span className="tabular-nums">{formatEventDate(ev.eventDate)}</span>
                           <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">
-                            {ev.availableSeats > 0 ? `${ev.availableSeats} open` : 'Full'}
+                          <span
+                            className={
+                              phase === 'ongoing'
+                                ? 'text-emerald-400 font-medium'
+                                : phase === 'completed'
+                                  ? 'text-slate-500'
+                                  : 'text-slate-300'
+                            }
+                          >
+                            {phase === 'ongoing' ? 'Ongoing' : phase === 'completed' ? 'Completed' : formatEventFee(ev.entryFee, ev.currency)}
                           </span>
+                          {ev.isDemo && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-slate-500">Demo</span>
+                            </>
+                          )}
                         </div>
 
                         <Link to={`/events/${ev.id}`} className="block mt-2">
@@ -323,9 +384,26 @@ export function ParticipantDashboard() {
                         </Link>
                         <p className="text-xs text-slate-400 mt-1.5 line-clamp-2 leading-relaxed">{ev.description}</p>
 
-                        <div className="mt-3 flex items-center gap-1.5 text-xs text-slate-400">
-                          <MapPin className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                          <span className="truncate">{ev.venue}</span>
+                        <div className="mt-3 flex items-center justify-between gap-2 text-xs text-slate-400">
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <MapPin className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            <span className="truncate">{ev.venue}</span>
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-300 shrink-0">
+                            {ev.availableSeats > 0
+                              ? `${ev.availableSeats} open`
+                              : ev.waitlistCount > 0
+                                ? `Waitlist (${ev.waitlistCount})`
+                                : 'Full'}
+                          </span>
+                        </div>
+
+                        <div className="mt-1.5 flex items-center gap-2 text-[11px] text-slate-500 capitalize">
+                          <span>{ev.eventMode === 'offline' ? 'In-Person' : ev.eventMode || 'In-Person'}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatEventFee(ev.entryFee, ev.currency)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="truncate">{ev.organiserName}</span>
                         </div>
                       </div>
 

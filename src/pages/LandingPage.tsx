@@ -2,18 +2,22 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Calendar, MapPin, QrCode, ShieldCheck, BarChart3, Users } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, formatEventDate } from '../lib/api';
+import { apiRequest, formatEventDate, formatEventFee, getEventPhase } from '../lib/api';
 import { EventImage } from '../components/EventImage';
 import type { EventItem } from '../types';
 
 export function LandingPage() {
   const { user } = useAuth();
   const [events, setEvents] = useState<EventItem[]>([]);
+  const [totalEventCount, setTotalEventCount] = useState(0);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     apiRequest<{ events: EventItem[] }>('/api/events/public')
-      .then((res) => setEvents(res.events.slice(0, 4)))
+      .then((res) => {
+        setTotalEventCount(res.events.length);
+        setEvents(res.events.slice(0, 6));
+      })
       .catch(() => setEvents([]))
       .finally(() => setLoading(false));
   }, []);
@@ -105,7 +109,7 @@ export function LandingPage() {
                   </p>
                 </div>
                 <span className="text-xs font-mono text-slate-300 tabular-nums shrink-0">
-                  {events.length} Live Events
+                  {totalEventCount} Live Events
                 </span>
               </div>
             </div>
@@ -166,49 +170,58 @@ export function LandingPage() {
               <p className="text-sm text-slate-500 mt-1">Register as an organiser to create and publish the first event.</p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {events.map((ev) => (
-                <Link
-                  key={ev.id}
-                  to={`/events/${ev.id}`}
-                  className="group rounded-xl border border-slate-800/80 bg-[#0D1322] hover:border-slate-700 overflow-hidden transition-colors flex flex-col"
-                >
-                  <div className="aspect-[16/9] overflow-hidden bg-[#111827]">
-                    <EventImage
-                      src={ev.imageUrl}
-                      alt={ev.title}
-                      className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
-                    />
-                  </div>
-                  <div className="p-6 flex-1 flex flex-col justify-between gap-4">
-                    <div>
-                      <div className="flex items-center gap-2 text-xs text-slate-400">
-                        <span className="text-indigo-400 font-medium">{ev.category}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">{formatEventDate(ev.eventDate)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">
-                          {ev.availableSeats > 0 ? `${ev.availableSeats} seats left` : 'Waitlist open'}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {events.map((ev) => {
+                const phase = getEventPhase(ev);
+                return (
+                  <Link
+                    key={ev.id}
+                    to={`/events/${ev.id}`}
+                    className="group rounded-xl border border-slate-800/80 bg-[#0D1322] hover:border-slate-700 overflow-hidden transition-colors flex flex-col"
+                  >
+                    <div className="aspect-[16/9] overflow-hidden bg-[#111827]">
+                      <EventImage
+                        src={ev.imageUrl}
+                        alt={ev.title}
+                        className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
+                      />
+                    </div>
+                    <div className="p-6 flex-1 flex flex-col justify-between gap-4">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
+                          <span className="text-indigo-400 font-medium">{ev.category}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">{formatEventDate(ev.eventDate)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className={phase === 'ongoing' ? 'text-emerald-400 font-medium' : 'capitalize'}>
+                            {phase === 'ongoing' ? 'Live Now' : formatEventFee(ev.entryFee, ev.currency)}
+                          </span>
+                          {ev.isDemo && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-slate-500">Demo</span>
+                            </>
+                          )}
+                        </div>
+                        <h3 className="text-lg font-display font-semibold text-white mt-2 group-hover:text-indigo-300 transition-colors">
+                          {ev.title}
+                        </h3>
+                        <p className="text-sm text-slate-400 mt-2 line-clamp-2 leading-relaxed">{ev.description}</p>
+                      </div>
+
+                      <div className="pt-4 border-t border-slate-800/80 flex items-center justify-between gap-4 text-xs text-slate-400">
+                        <span className="flex items-center gap-1.5 truncate">
+                          <MapPin className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          <span className="truncate">{ev.venue}</span>
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-300 shrink-0">
+                          {ev.availableSeats > 0 ? `${ev.availableSeats} open` : 'Waitlist'}
                         </span>
                       </div>
-                      <h3 className="text-lg font-display font-semibold text-white mt-2 group-hover:text-indigo-300 transition-colors">
-                        {ev.title}
-                      </h3>
-                      <p className="text-sm text-slate-400 mt-2 line-clamp-2 leading-relaxed">{ev.description}</p>
                     </div>
-
-                    <div className="pt-4 border-t border-slate-800/80 flex items-center justify-between gap-4 text-xs text-slate-400">
-                      <span className="flex items-center gap-1.5 truncate">
-                        <MapPin className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        <span className="truncate">{ev.venue}</span>
-                      </span>
-                      <span className="font-mono tabular-nums text-slate-300 shrink-0">
-                        {ev.confirmedCount}/{ev.capacity}
-                      </span>
-                    </div>
-                  </div>
-                </Link>
-              ))}
+                  </Link>
+                );
+              })}
             </div>
           )}
         </div>

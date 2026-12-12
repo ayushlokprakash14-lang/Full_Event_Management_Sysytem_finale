@@ -1,9 +1,10 @@
 import React from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useSearchParams } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
 import { LandingPage } from './pages/LandingPage';
 import { AuthPage } from './pages/AuthPage';
+import { AuthCallbackPage } from './pages/AuthCallbackPage';
 import { EventDetailPage } from './pages/EventDetailPage';
 import { ParticipantDashboard } from './pages/ParticipantDashboard';
 import { OrganiserDashboard } from './pages/OrganiserDashboard';
@@ -34,6 +35,9 @@ function ProtectedRoute({ role, children }: { role: UserRole; children: React.Re
 
 function GuestOnlyRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
+  const [searchParams] = useSearchParams();
+  const isPasswordReset = searchParams.get('mode') === 'reset';
+
   if (loading) {
     return (
       <div className="min-h-screen bg-[#070B14] flex items-center justify-center">
@@ -41,7 +45,7 @@ function GuestOnlyRoute({ children }: { children: React.ReactNode }) {
       </div>
     );
   }
-  if (user) {
+  if (user && !isPasswordReset) {
     return <Navigate to={user.role === 'organiser' ? '/organiser' : '/participant'} replace />;
   }
   return <>{children}</>;
@@ -62,6 +66,7 @@ export default function App() {
                 </GuestOnlyRoute>
               }
             />
+            <Route path="/auth/callback" element={<AuthCallbackPage />} />
             <Route path="/events/:id" element={<EventDetailPage />} />
             <Route path="/verify" element={<VerifyCertificatePage />} />
             <Route path="/verify/:code" element={<VerifyCertificatePage />} />

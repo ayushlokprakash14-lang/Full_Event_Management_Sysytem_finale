@@ -244,6 +244,23 @@ ensureColumn('certificates', 'issued_by', `TEXT REFERENCES profiles(id) ON DELET
 ensureColumn('certificates', 'revoked_at', `TEXT`);
 ensureColumn('certificates', 'revoked_reason', `TEXT`);
 
+// Demo metadata & rich event/profile columns (non-destructive)
+ensureColumn('profiles', 'is_demo', `INTEGER NOT NULL DEFAULT 0`);
+ensureColumn('profiles', 'bio', `TEXT NOT NULL DEFAULT ''`);
+ensureColumn('profiles', 'interests', `TEXT NOT NULL DEFAULT '[]'`);
+ensureColumn('profiles', 'avatar_url', `TEXT`);
+ensureColumn('profiles', 'email_confirmed', `INTEGER NOT NULL DEFAULT 1`);
+ensureColumn('profiles', 'email_confirm_token_hash', `TEXT`);
+ensureColumn('profiles', 'password_reset_token_hash', `TEXT`);
+ensureColumn('profiles', 'password_reset_expires_at', `TEXT`);
+
+ensureColumn('events', 'end_date', `TEXT`);
+ensureColumn('events', 'event_mode', `TEXT NOT NULL DEFAULT 'offline'`);
+ensureColumn('events', 'entry_fee', `REAL NOT NULL DEFAULT 0`);
+ensureColumn('events', 'currency', `TEXT NOT NULL DEFAULT 'INR'`);
+ensureColumn('events', 'tags', `TEXT NOT NULL DEFAULT '[]'`);
+ensureColumn('events', 'is_demo', `INTEGER NOT NULL DEFAULT 0`);
+
 
 export function runTransaction<T>(fn: () => T): T {
   db.exec('BEGIN IMMEDIATE');

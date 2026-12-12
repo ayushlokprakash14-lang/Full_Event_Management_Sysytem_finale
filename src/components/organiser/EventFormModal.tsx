@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { AlertCircle, Plus, Trash2, X } from 'lucide-react';
 import { ApiError, apiRequest, EVENT_CATEGORIES, PRESET_EVENT_IMAGES } from '../../lib/api';
-import type { EventItem, EventStatus, ScheduleItem } from '../../types';
+import type { EventItem, EventMode, EventStatus, ScheduleItem } from '../../types';
 
 interface EventFormModalProps {
   existingEvent?: EventItem | null;
@@ -9,7 +9,7 @@ interface EventFormModalProps {
   onClose: () => void;
 }
 
-function toLocalDateTimeInput(iso: string | undefined, offsetDays = 14): string {
+function toLocalDateTimeInput(iso: string | null | undefined, offsetDays = 14): string {
   const date = iso ? new Date(iso) : new Date(Date.now() + offsetDays * 24 * 60 * 60 * 1000);
   if (Number.isNaN(date.getTime())) return '';
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -22,8 +22,12 @@ export function EventFormModal({ existingEvent, onSaved, onClose }: EventFormMod
   const [title, setTitle] = useState(existingEvent?.title || '');
   const [description, setDescription] = useState(existingEvent?.description || '');
   const [category, setCategory] = useState(existingEvent?.category || 'Technology');
+  const [eventMode, setEventMode] = useState<EventMode>(existingEvent?.eventMode || 'offline');
+  const [entryFee, setEntryFee] = useState(String(existingEvent?.entryFee ?? 0));
+  const [tagsInput, setTagsInput] = useState((existingEvent?.tags || []).join(', '));
   const [venue, setVenue] = useState(existingEvent?.venue || '');
   const [eventDate, setEventDate] = useState(toLocalDateTimeInput(existingEvent?.eventDate, 14));
+  const [endDate, setEndDate] = useState(existingEvent?.endDate ? toLocalDateTimeInput(existingEvent.endDate, 14) : '');
   const [registrationDeadline, setRegistrationDeadline] = useState(
     toLocalDateTimeInput(existingEvent?.registrationDeadline, 12),
   );
@@ -63,8 +67,16 @@ export function EventFormModal({ existingEvent, onSaved, onClose }: EventFormMod
         title,
         description,
         category,
+        eventMode,
+        entryFee: Number(entryFee) || 0,
+        currency: existingEvent?.currency || 'INR',
+        tags: tagsInput
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
         venue,
         eventDate: new Date(eventDate).toISOString(),
+        endDate: endDate ? new Date(endDate).toISOString() : null,
         registrationDeadline: new Date(registrationDeadline).toISOString(),
         capacity: Number(capacity),
         status: overrideStatus || status,
@@ -193,6 +205,37 @@ export function EventFormModal({ existingEvent, onSaved, onClose }: EventFormMod
               />
             </div>
 
+            <div>
+              <label htmlFor="ev-mode" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Event Format
+              </label>
+              <select
+                id="ev-mode"
+                value={eventMode}
+                onChange={(e) => setEventMode(e.target.value as EventMode)}
+                className="w-full px-3.5 py-2.5 text-sm bg-[#070B14] border border-slate-800 rounded-lg text-white focus:outline-none focus:border-indigo-500"
+              >
+                <option value="offline">In-Person (Offline)</option>
+                <option value="online">Online</option>
+                <option value="hybrid">Hybrid</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="ev-fee" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Entry Fee (INR · 0 for Free)
+              </label>
+              <input
+                id="ev-fee"
+                type="number"
+                min={0}
+                max={1000000}
+                value={entryFee}
+                onChange={(e) => setEntryFee(e.target.value)}
+                className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums bg-[#070B14] border border-slate-800 rounded-lg text-white focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
             <div className="md:col-span-2">
               <label htmlFor="ev-venue" className="block text-xs font-medium text-slate-300 mb-1.5">
                 Venue / Location
@@ -204,14 +247,14 @@ export function EventFormModal({ existingEvent, onSaved, onClose }: EventFormMod
                 minLength={3}
                 value={venue}
                 onChange={(e) => setVenue(e.target.value)}
-                placeholder="Convention Center, Hall B — San Francisco"
+                placeholder="Convention Center, Hall B — Bengaluru"
                 className="w-full px-3.5 py-2.5 text-sm bg-[#070B14] border border-slate-800 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
             <div>
               <label htmlFor="ev-date" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Event Date &amp; Time
+                Start Date &amp; Time
               </label>
               <input
                 id="ev-date"
@@ -219,6 +262,19 @@ export function EventFormModal({ existingEvent, onSaved, onClose }: EventFormMod
                 required
                 value={eventDate}
                 onChange={(e) => setEventDate(e.target.value)}
+                className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#070B14] border border-slate-800 rounded-lg text-white focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="ev-end-date" className="block text-xs font-medium text-slate-300 mb-1.5">
+                End Date &amp; Time (optional)
+              </label>
+              <input
+                id="ev-end-date"
+                type="datetime-local"
+                value={endDate}
+                onChange={(e) => setEndDate(e.target.value)}
                 className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#070B14] border border-slate-800 rounded-lg text-white focus:outline-none focus:border-indigo-500"
               />
             </div>
@@ -234,6 +290,20 @@ export function EventFormModal({ existingEvent, onSaved, onClose }: EventFormMod
                 value={registrationDeadline}
                 onChange={(e) => setRegistrationDeadline(e.target.value)}
                 className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#070B14] border border-slate-800 rounded-lg text-white focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="ev-tags" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Tags (comma-separated)
+              </label>
+              <input
+                id="ev-tags"
+                type="text"
+                value={tagsInput}
+                onChange={(e) => setTagsInput(e.target.value)}
+                placeholder="Hackathon, AI, Workshop"
+                className="w-full px-3.5 py-2.5 text-sm bg-[#070B14] border border-slate-800 rounded-lg text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
 

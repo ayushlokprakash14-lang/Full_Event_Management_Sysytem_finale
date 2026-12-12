@@ -353,7 +353,12 @@ export function NetworkingPanel() {
                   <div key={peer.userId} className="p-5 space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <h3 className="text-base font-display font-semibold text-white">{peer.fullName}</h3>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-display font-semibold text-white">{peer.fullName}</h3>
+                          {peer.isDemo && (
+                            <span className="text-[11px] font-medium text-slate-500">· Demo Profile</span>
+                          )}
+                        </div>
                         {(peer.roleTitle || peer.company) && (
                           <p className="text-xs text-slate-400 mt-0.5">
                             {[peer.roleTitle, peer.company].filter(Boolean).join(' · ')}

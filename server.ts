@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,6 +23,7 @@ import {
   generateRegistrationCode,
   runTransaction,
 } from './src/server/db.ts';
+import { seedComprehensiveDemoData } from './src/server/seedDemoData.ts';
 import {
   notifyOrganiserUpdate,
   registerOrganiserStream,
@@ -32,6 +34,7 @@ import type {
   AnnouncementPriority,
   CheckInResult,
   EventItem,
+  EventMode,
   EventStatus,
   HealthScoreBreakdown,
   RegistrationItem,
@@ -39,6 +42,9 @@ import type {
   ScheduleItem,
   UserRole,
 } from './src/types.ts';
+
+// Populate realistic demo events, profiles, schedules, budgets, feedback, lost & found, and certificates idempotently
+seedComprehensiveDemoData();
 
 const app = express();
 app.set('trust proxy', 1);
@@ -48,12 +54,33 @@ app.use(express.json({ limit: '1mb' }));
 // Validation & Domain Helpers
 // ============================================================================
 
-const VALID_CATEGORIES = ['Technology', 'Design', 'Business', 'Workshop', 'Conference', 'Community', 'Music'];
+const VALID_CATEGORIES = [
+  'Technology',
+  'College & University',
+  'Education & Career',
+  'Sports & Fitness',
+  'Cultural & Entertainment',
+  'Business & Entrepreneurship',
+  'Social & Community',
+  // Legacy categories preserved for backwards compatibility
+  'Design',
+  'Business',
+  'Workshop',
+  'Conference',
+  'Community',
+  'Music',
+];
+const VALID_MODES: EventMode[] = ['offline', 'online', 'hybrid'];
 const VALID_STATUSES: EventStatus[] = ['draft', 'published', 'completed', 'cancelled'];
 const VALID_PRIORITIES: AnnouncementPriority[] = ['info', 'update', 'urgent'];
 
+function hashAuthToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
 function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  if (!email || email.length > 254) return false;
+  return /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(email);
 }
 
 function sanitizeImageUrl(url: unknown): string | null {
@@ -129,9 +156,15 @@ interface EventRow {
   image_url: string | null;
   venue: string;
   event_date: string;
+  end_date: string | null;
   registration_deadline: string;
   capacity: number;
   category: string;
+  event_mode: EventMode | null;
+  entry_fee: number | null;
+  currency: string | null;
+  tags: string | null;
+  is_demo: number | null;
   status: EventStatus;
   confirmed_count: number;
   waitlist_count: number;
@@ -139,6 +172,23 @@ interface EventRow {
   schedule_count: number;
   created_at: string;
   updated_at: string;
+}
+
+function parseTags(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((t): t is string => typeof t === 'string' && t.trim().length > 0);
+    }
+  } catch {
+    // Fallback comma-separated
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
 }
 
 function mapEventRow(row: EventRow): EventItem {
@@ -157,9 +207,15 @@ function mapEventRow(row: EventRow): EventItem {
     imageUrl: row.image_url,
     venue: row.venue,
     eventDate: row.event_date,
+    endDate: row.end_date ?? null,
     registrationDeadline: row.registration_deadline,
     capacity: row.capacity,
     category: row.category,
+    eventMode: row.event_mode && VALID_MODES.includes(row.event_mode) ? row.event_mode : 'offline',
+    entryFee: Number(row.entry_fee || 0),
+    currency: row.currency || 'INR',
+    tags: parseTags(row.tags),
+    isDemo: Boolean(row.is_demo),
     status: row.status,
     confirmedCount: confirmed,
     waitlistCount: waitlist,
@@ -235,33 +291,57 @@ app.post('/api/auth/register', (req, res) => {
       typeof req.body?.organization === 'string' && req.body.organization.trim()
         ? req.body.organization.trim().slice(0, 120)
         : null;
+    const requireEmailConfirmation = Boolean(req.body?.requireEmailConfirmation);
 
     if (!fullName || fullName.length < 2 || fullName.length > 100) {
-      res.status(400).json({ error: 'Please enter your full name (2–100 characters).' });
+      res.status(400).json({ error: 'Please enter your full name (2–100 characters).', code: 'INVALID_NAME' });
       return;
     }
     if (!isValidEmail(email)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
+      res.status(400).json({ error: 'Invalid email format. Please enter a valid email address.', code: 'INVALID_EMAIL_FORMAT' });
       return;
     }
     if (password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      res.status(400).json({ error: 'Password must be at least 8 characters long.', code: 'WEAK_PASSWORD' });
       return;
     }
 
-    const existing = db.prepare('SELECT id FROM profiles WHERE email = ?').get(email);
+    const existing = db.prepare('SELECT id FROM profiles WHERE LOWER(email) = ?').get(email);
     if (existing) {
-      res.status(409).json({ error: 'An account with this email already exists. Try signing in instead.' });
+      res.status(409).json({
+        error: 'An account with this email already exists. Try signing in instead.',
+        code: 'ACCOUNT_EXISTS',
+      });
       return;
     }
 
     const id = generateId();
     const passwordHash = hashPassword(password);
+    const confirmToken = requireEmailConfirmation ? crypto.randomBytes(32).toString('hex') : null;
+    const confirmTokenHash = confirmToken ? hashAuthToken(confirmToken) : null;
 
     db.prepare(
-      `INSERT INTO profiles (id, email, password_hash, full_name, role, organization)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(id, email, passwordHash, fullName, role, role === 'organiser' ? organization : null);
+      `INSERT INTO profiles (id, email, password_hash, full_name, role, organization, is_demo, email_confirmed, email_confirm_token_hash)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+    ).run(
+      id,
+      email,
+      passwordHash,
+      fullName,
+      role,
+      role === 'organiser' ? organization : null,
+      requireEmailConfirmation ? 0 : 1,
+      confirmTokenHash,
+    );
+
+    if (requireEmailConfirmation) {
+      res.status(201).json({
+        requiresEmailConfirmation: true,
+        message: 'Account created! A confirmation email has been sent. Please verify your email address before signing in.',
+        user: null,
+      });
+      return;
+    }
 
     const { token } = createSession(id);
     setSessionCookie(res, token);
@@ -279,18 +359,21 @@ app.post('/api/auth/register', (req, res) => {
 
     res.status(201).json({
       token,
+      requiresEmailConfirmation: false,
+      message: 'Account successfully created.',
       user: {
         id: profile.id,
         email: profile.email,
         fullName: profile.full_name,
         role: profile.role,
         organization: profile.organization,
+        emailConfirmed: true,
         createdAt: profile.created_at,
       },
     });
   } catch (error) {
     console.error('Register error:', error);
-    res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
+    res.status(500).json({ error: 'Unable to create account right now. Please try again.', code: 'SERVER_ERROR' });
   }
 });
 
@@ -299,13 +382,27 @@ app.post('/api/auth/login', (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    if (!email || !password) {
-      res.status(400).json({ error: 'Email and password are required.' });
+    if (!email) {
+      res.status(400).json({ error: 'Please enter your email address.', code: 'INVALID_EMAIL_FORMAT' });
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Invalid email format. Please enter a valid email address.', code: 'INVALID_EMAIL_FORMAT' });
+      return;
+    }
+    if (!password) {
+      res.status(400).json({ error: 'Please enter your password.', code: 'PASSWORD_REQUIRED' });
       return;
     }
 
     const row = db
-      .prepare('SELECT id, email, password_hash, full_name, role, organization, created_at FROM profiles WHERE email = ?')
+      .prepare(
+        `SELECT id, email, password_hash, full_name, role, organization, created_at,
+                COALESCE(is_demo, 0) AS is_demo,
+                COALESCE(email_confirmed, 1) AS email_confirmed
+         FROM profiles
+         WHERE LOWER(email) = ?`,
+      )
       .get(email) as
       | {
           id: string;
@@ -315,11 +412,21 @@ app.post('/api/auth/login', (req, res) => {
           role: UserRole;
           organization: string | null;
           created_at: string;
+          is_demo: number;
+          email_confirmed: number;
         }
       | undefined;
 
-    if (!row || !verifyPassword(password, row.password_hash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
+    if (!row || row.is_demo || !verifyPassword(password, row.password_hash)) {
+      res.status(401).json({ error: 'Incorrect email or password.', code: 'INVALID_CREDENTIALS' });
+      return;
+    }
+
+    if (!row.email_confirmed) {
+      res.status(403).json({
+        error: 'Email not confirmed yet. Please check your inbox and click the confirmation link before signing in.',
+        code: 'EMAIL_NOT_CONFIRMED',
+      });
       return;
     }
 
@@ -334,12 +441,159 @@ app.post('/api/auth/login', (req, res) => {
         fullName: row.full_name,
         role: row.role,
         organization: row.organization,
+        emailConfirmed: true,
         createdAt: row.created_at,
       },
     });
   } catch (error) {
     console.error('Login error:', error);
-    res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+    res.status(500).json({ error: 'Unable to sign in right now. Please try again.', code: 'SERVER_ERROR' });
+  }
+});
+
+app.post('/api/auth/verify-email', (req, res) => {
+  try {
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (!rawToken) {
+      res.status(400).json({ error: 'Verification token is missing or invalid.', code: 'INVALID_TOKEN' });
+      return;
+    }
+
+    const tokenHash = hashAuthToken(rawToken);
+    const row = db
+      .prepare(
+        `SELECT id, email, full_name, role, organization, created_at
+         FROM profiles
+         WHERE email_confirm_token_hash = ? AND COALESCE(is_demo, 0) = 0`,
+      )
+      .get(tokenHash) as
+      | {
+          id: string;
+          email: string;
+          full_name: string;
+          role: UserRole;
+          organization: string | null;
+          created_at: string;
+        }
+      | undefined;
+
+    if (!row) {
+      res.status(400).json({
+        error: 'This confirmation link is invalid or has already been used. Try signing in directly.',
+        code: 'INVALID_TOKEN',
+      });
+      return;
+    }
+
+    db.prepare(`UPDATE profiles SET email_confirmed = 1, email_confirm_token_hash = NULL WHERE id = ?`).run(row.id);
+
+    const { token } = createSession(row.id);
+    setSessionCookie(res, token);
+
+    res.json({
+      token,
+      message: 'Email verified successfully.',
+      user: {
+        id: row.id,
+        email: row.email,
+        fullName: row.full_name,
+        role: row.role,
+        organization: row.organization,
+        emailConfirmed: true,
+        createdAt: row.created_at,
+      },
+    });
+  } catch (error) {
+    console.error('Verify email error:', error);
+    res.status(500).json({ error: 'Unable to verify email right now.', code: 'SERVER_ERROR' });
+  }
+});
+
+app.post('/api/auth/forgot-password', (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Invalid email format. Please enter a valid email address.', code: 'INVALID_EMAIL_FORMAT' });
+      return;
+    }
+
+    const row = db
+      .prepare(`SELECT id FROM profiles WHERE LOWER(email) = ? AND COALESCE(is_demo, 0) = 0`)
+      .get(email) as { id: string } | undefined;
+
+    if (row) {
+      const resetToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashAuthToken(resetToken);
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+      db.prepare(
+        `UPDATE profiles
+         SET password_reset_token_hash = ?, password_reset_expires_at = ?
+         WHERE id = ?`,
+      ).run(tokenHash, expiresAt, row.id);
+    }
+
+    // Never reveal whether an account exists or expose reset tokens in the HTTP response
+    res.json({
+      ok: true,
+      message:
+        'If an account exists for this email, password reset instructions have been initiated. On Supabase-connected deployments, check your inbox for the reset link.',
+    });
+  } catch (error) {
+    console.error('Forgot password error:', error);
+    res.status(500).json({ error: 'Unable to process password reset request.', code: 'SERVER_ERROR' });
+  }
+});
+
+app.post('/api/auth/reset-password', (req, res) => {
+  try {
+    const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+    if (newPassword.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters long.', code: 'WEAK_PASSWORD' });
+      return;
+    }
+    if (!rawToken) {
+      res.status(400).json({ error: 'Password reset token is missing or expired.', code: 'INVALID_TOKEN' });
+      return;
+    }
+
+    const tokenHash = hashAuthToken(rawToken);
+    const row = db
+      .prepare(
+        `SELECT id, password_reset_expires_at
+         FROM profiles
+         WHERE password_reset_token_hash = ? AND COALESCE(is_demo, 0) = 0`,
+      )
+      .get(tokenHash) as { id: string; password_reset_expires_at: string | null } | undefined;
+
+    if (!row || !row.password_reset_expires_at || new Date(row.password_reset_expires_at).getTime() <= Date.now()) {
+      res.status(400).json({
+        error: 'This password reset link is invalid or has expired. Please request a new one.',
+        code: 'INVALID_TOKEN',
+      });
+      return;
+    }
+
+    const nextHash = hashPassword(newPassword);
+    runTransaction(() => {
+      db.prepare(
+        `UPDATE profiles
+         SET password_hash = ?, password_reset_token_hash = NULL, password_reset_expires_at = NULL, email_confirmed = 1
+         WHERE id = ?`,
+      ).run(nextHash, row.id);
+      // Revoke existing sessions so old credentials/tokens cannot stay active
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+    });
+
+    clearSessionCookie(res);
+    res.json({
+      ok: true,
+      message: 'Password reset successful. You can now sign in with your new password.',
+    });
+  } catch (error) {
+    console.error('Reset password error:', error);
+    res.status(500).json({ error: 'Unable to reset password right now.', code: 'SERVER_ERROR' });
   }
 });
 
@@ -372,6 +626,9 @@ app.get('/api/events/public', optionalAuth, (req: AuthenticatedRequest, res) => 
   try {
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+    const mode = typeof req.query.mode === 'string' ? req.query.mode.trim().toLowerCase() : '';
+    const fee = typeof req.query.fee === 'string' ? req.query.fee.trim().toLowerCase() : '';
+    const phase = typeof req.query.phase === 'string' ? req.query.phase.trim().toLowerCase() : '';
 
     const conditions = [`e.status IN ('published', 'completed')`];
     const params: string[] = [];
@@ -380,15 +637,48 @@ app.get('/api/events/public', optionalAuth, (req: AuthenticatedRequest, res) => 
       conditions.push('e.category = ?');
       params.push(category);
     }
+    if (mode && VALID_MODES.includes(mode as EventMode)) {
+      conditions.push(`COALESCE(e.event_mode, 'offline') = ?`);
+      params.push(mode);
+    }
+    if (fee === 'free') {
+      conditions.push('COALESCE(e.entry_fee, 0) = 0');
+    } else if (fee === 'paid') {
+      conditions.push('COALESCE(e.entry_fee, 0) > 0');
+    }
     if (search) {
-      conditions.push('(LOWER(e.title) LIKE ? OR LOWER(e.description) LIKE ? OR LOWER(e.venue) LIKE ?)');
+      conditions.push(
+        '(LOWER(e.title) LIKE ? OR LOWER(e.description) LIKE ? OR LOWER(e.venue) LIKE ? OR LOWER(COALESCE(e.tags, \'\')) LIKE ? OR LOWER(p.full_name) LIKE ?)',
+      );
       const like = `%${search}%`;
-      params.push(like, like, like);
+      params.push(like, like, like, like, like);
     }
 
     const rows = db
-      .prepare(`${EVENT_SELECT_BASE} WHERE ${conditions.join(' AND ')} ORDER BY e.event_date ASC`)
+      .prepare(
+        `${EVENT_SELECT_BASE}
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY
+           CASE WHEN e.status = 'completed' THEN 1 ELSE 0 END ASC,
+           CASE WHEN e.status = 'completed' THEN e.event_date END DESC,
+           CASE WHEN e.status <> 'completed' THEN e.event_date END ASC`,
+      )
       .all(...params) as unknown as EventRow[];
+
+    const nowMs = Date.now();
+    const filteredRows = phase && phase !== 'all'
+      ? rows.filter((r) => {
+          const start = new Date(r.event_date).getTime();
+          const end = r.end_date ? new Date(r.end_date).getTime() : start + 4 * 60 * 60 * 1000;
+          const computed =
+            r.status === 'completed' || nowMs > end
+              ? 'completed'
+              : nowMs >= start && nowMs <= end
+                ? 'ongoing'
+                : 'upcoming';
+          return computed === phase;
+        })
+      : rows;
 
     const userRegistrations = new Map<string, RegistrationItem>();
     if (req.user) {
@@ -430,7 +720,7 @@ app.get('/api/events/public', optionalAuth, (req: AuthenticatedRequest, res) => 
       }
     }
 
-    const events = rows.map((row) => ({
+    const events = filteredRows.map((row) => ({
       ...mapEventRow(row),
       myRegistration: userRegistrations.get(row.id) ?? null,
     }));
@@ -1036,9 +1326,18 @@ app.get('/api/organiser/stream', requireAuth, requireRole('organiser'), (req: Au
 
 app.get('/api/organiser/events', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
   try {
-    const rows = db
-      .prepare(`${EVENT_SELECT_BASE} WHERE e.organiser_id = ? ORDER BY e.created_at DESC`)
-      .all(req.user!.id) as unknown as EventRow[];
+    const includeDemo = req.query.includeDemo === 'true';
+    const rows = includeDemo
+      ? (db
+          .prepare(
+            `${EVENT_SELECT_BASE}
+             WHERE e.organiser_id = ? OR COALESCE(e.is_demo, 0) = 1
+             ORDER BY COALESCE(e.is_demo, 0) ASC, e.event_date DESC`,
+          )
+          .all(req.user!.id) as unknown as EventRow[])
+      : (db
+          .prepare(`${EVENT_SELECT_BASE} WHERE e.organiser_id = ? ORDER BY e.created_at DESC`)
+          .all(req.user!.id) as unknown as EventRow[]);
 
     const events = rows.map((row) => ({
       ...mapEventRow(row),
@@ -1057,14 +1356,35 @@ function validateEventPayload(body: Record<string, unknown>) {
   const description = typeof body.description === 'string' ? body.description.trim() : '';
   const venue = typeof body.venue === 'string' ? body.venue.trim() : '';
   const eventDate = typeof body.eventDate === 'string' ? body.eventDate.trim() : '';
+  const rawEndDate = typeof body.endDate === 'string' ? body.endDate.trim() : '';
   const registrationDeadline = typeof body.registrationDeadline === 'string' ? body.registrationDeadline.trim() : '';
   const capacity = Number(body.capacity);
   const category = typeof body.category === 'string' && VALID_CATEGORIES.includes(body.category) ? body.category : 'Technology';
+  const eventMode: EventMode =
+    typeof body.eventMode === 'string' && VALID_MODES.includes(body.eventMode as EventMode)
+      ? (body.eventMode as EventMode)
+      : 'offline';
+  const rawFee = body.entryFee === undefined || body.entryFee === '' ? 0 : Number(body.entryFee);
+  const currency = typeof body.currency === 'string' && ['INR', 'USD', 'EUR', 'GBP'].includes(body.currency) ? body.currency : 'INR';
   const status: EventStatus =
     typeof body.status === 'string' && VALID_STATUSES.includes(body.status as EventStatus)
       ? (body.status as EventStatus)
       : 'draft';
   const imageUrl = sanitizeImageUrl(body.imageUrl);
+
+  const rawTags = Array.isArray(body.tags)
+    ? body.tags
+    : typeof body.tags === 'string'
+      ? body.tags.split(',')
+      : [];
+  const tags = Array.from(
+    new Set(
+      rawTags
+        .filter((t): t is string => typeof t === 'string')
+        .map((t) => t.trim().slice(0, 32))
+        .filter(Boolean),
+    ),
+  ).slice(0, 8);
 
   if (!title || title.length < 3 || title.length > 140) {
     return { error: 'Event title must be between 3 and 140 characters.' } as const;
@@ -1078,6 +1398,17 @@ function validateEventPayload(body: Record<string, unknown>) {
   if (!eventDate || Number.isNaN(new Date(eventDate).getTime())) {
     return { error: 'Please provide a valid event date and time.' } as const;
   }
+  let endDateIso: string | null = null;
+  if (rawEndDate) {
+    const parsedEnd = new Date(rawEndDate);
+    if (Number.isNaN(parsedEnd.getTime())) {
+      return { error: 'Please provide a valid event end date and time.' } as const;
+    }
+    if (parsedEnd.getTime() < new Date(eventDate).getTime()) {
+      return { error: 'Event end date cannot be earlier than the start date.' } as const;
+    }
+    endDateIso = parsedEnd.toISOString();
+  }
   if (!registrationDeadline || Number.isNaN(new Date(registrationDeadline).getTime())) {
     return { error: 'Please provide a valid registration deadline.' } as const;
   }
@@ -1086,6 +1417,9 @@ function validateEventPayload(body: Record<string, unknown>) {
   }
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100000) {
     return { error: 'Capacity must be a whole number between 1 and 100,000.' } as const;
+  }
+  if (Number.isNaN(rawFee) || rawFee < 0 || rawFee > 1000000) {
+    return { error: 'Entry fee must be 0 or a valid positive number.' } as const;
   }
 
   const rawSchedule = Array.isArray(body.schedule) ? body.schedule : [];
@@ -1115,9 +1449,14 @@ function validateEventPayload(body: Record<string, unknown>) {
       description,
       venue,
       eventDate: new Date(eventDate).toISOString(),
+      endDate: endDateIso,
       registrationDeadline: new Date(registrationDeadline).toISOString(),
       capacity,
       category,
+      eventMode,
+      entryFee: Math.round(rawFee * 100) / 100,
+      currency,
+      tags,
       status,
       imageUrl,
       schedule,
@@ -1137,8 +1476,11 @@ app.post('/api/organiser/events', requireAuth, requireRole('organiser'), (req: A
 
     runTransaction(() => {
       db.prepare(
-        `INSERT INTO events (id, organiser_id, title, description, image_url, venue, event_date, registration_deadline, capacity, category, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO events (
+           id, organiser_id, title, description, image_url, venue, event_date, end_date,
+           registration_deadline, capacity, category, event_mode, entry_fee, currency, tags, is_demo, status
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       ).run(
         eventId,
         req.user!.id,
@@ -1147,9 +1489,14 @@ app.post('/api/organiser/events', requireAuth, requireRole('organiser'), (req: A
         data.imageUrl,
         data.venue,
         data.eventDate,
+        data.endDate,
         data.registrationDeadline,
         data.capacity,
         data.category,
+        data.eventMode,
+        data.entryFee,
+        data.currency,
+        JSON.stringify(data.tags),
         data.status === 'published' ? 'published' : 'draft',
       );
 
@@ -1186,9 +1533,13 @@ app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req
   try {
     const eventId = req.params.id;
     const existing = db
-      .prepare('SELECT id, organiser_id FROM events WHERE id = ?')
-      .get(eventId) as { id: string; organiser_id: string } | undefined;
+      .prepare('SELECT id, organiser_id, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; is_demo: number } | undefined;
 
+    if (existing?.is_demo) {
+      res.status(403).json({ error: 'Demo showcase events are read-only. Create your own event to edit it.' });
+      return;
+    }
     if (!existing || existing.organiser_id !== req.user!.id) {
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
@@ -1215,8 +1566,9 @@ app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req
     runTransaction(() => {
       db.prepare(
         `UPDATE events
-         SET title = ?, description = ?, image_url = ?, venue = ?, event_date = ?,
-             registration_deadline = ?, capacity = ?, category = ?, status = ?,
+         SET title = ?, description = ?, image_url = ?, venue = ?, event_date = ?, end_date = ?,
+             registration_deadline = ?, capacity = ?, category = ?, event_mode = ?, entry_fee = ?,
+             currency = ?, tags = ?, status = ?,
              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
          WHERE id = ?`,
       ).run(
@@ -1225,9 +1577,14 @@ app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req
         data.imageUrl,
         data.venue,
         data.eventDate,
+        data.endDate,
         data.registrationDeadline,
         data.capacity,
         data.category,
+        data.eventMode,
+        data.entryFee,
+        data.currency,
+        JSON.stringify(data.tags),
         data.status,
         eventId,
       );
@@ -1314,9 +1671,13 @@ app.patch('/api/organiser/events/:id/status', requireAuth, requireRole('organise
     }
 
     const existing = db
-      .prepare('SELECT id, organiser_id, title, status FROM events WHERE id = ?')
-      .get(eventId) as { id: string; organiser_id: string; title: string; status: EventStatus } | undefined;
+      .prepare('SELECT id, organiser_id, title, status, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string; status: EventStatus; is_demo: number } | undefined;
 
+    if (existing?.is_demo) {
+      res.status(403).json({ error: 'Demo showcase events are read-only.' });
+      return;
+    }
     if (!existing || existing.organiser_id !== req.user!.id) {
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
@@ -1361,9 +1722,13 @@ app.delete('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (
   try {
     const eventId = req.params.id;
     const existing = db
-      .prepare('SELECT id, organiser_id, status FROM events WHERE id = ?')
-      .get(eventId) as { id: string; organiser_id: string; status: EventStatus } | undefined;
+      .prepare('SELECT id, organiser_id, status, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; status: EventStatus; is_demo: number } | undefined;
 
+    if (existing?.is_demo) {
+      res.status(403).json({ error: 'Demo showcase events are read-only.' });
+      return;
+    }
     if (!existing || existing.organiser_id !== req.user!.id) {
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
@@ -1386,10 +1751,10 @@ app.get('/api/organiser/events/:id/registrations', requireAuth, requireRole('org
   try {
     const eventId = req.params.id;
     const event = db
-      .prepare('SELECT id, organiser_id, title FROM events WHERE id = ?')
-      .get(eventId) as { id: string; organiser_id: string; title: string } | undefined;
+      .prepare('SELECT id, organiser_id, title, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string; is_demo: number } | undefined;
 
-    if (!event || event.organiser_id !== req.user!.id) {
+    if (!event || (event.organiser_id !== req.user!.id && !event.is_demo)) {
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
     }
@@ -1465,9 +1830,13 @@ app.post('/api/organiser/events/:id/checkin', requireAuth, requireRole('organise
     }
 
     const event = db
-      .prepare('SELECT id, organiser_id, title, status FROM events WHERE id = ?')
-      .get(eventId) as { id: string; organiser_id: string; title: string; status: EventStatus } | undefined;
+      .prepare('SELECT id, organiser_id, title, status, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string; status: EventStatus; is_demo: number } | undefined;
 
+    if (event?.is_demo) {
+      res.status(403).json({ error: 'Demo showcase events are read-only and cannot be checked in.' });
+      return;
+    }
     if (!event || event.organiser_id !== req.user!.id) {
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
@@ -1698,9 +2067,13 @@ app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('or
     }
 
     const event = db
-      .prepare('SELECT id, organiser_id, title FROM events WHERE id = ?')
-      .get(eventId) as { id: string; organiser_id: string; title: string } | undefined;
+      .prepare('SELECT id, organiser_id, title, COALESCE(is_demo, 0) AS is_demo FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string; is_demo: number } | undefined;
 
+    if (event?.is_demo) {
+      res.status(403).json({ error: 'Demo showcase events are read-only. Create your own event to publish announcements.' });
+      return;
+    }
     if (!event || event.organiser_id !== req.user!.id) {
       res.status(404).json({ error: 'Event not found or access denied.' });
       return;
@@ -1771,9 +2144,18 @@ app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('or
 
 app.get('/api/organiser/analytics', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
   try {
-    const rows = db
-      .prepare(`${EVENT_SELECT_BASE} WHERE e.organiser_id = ? ORDER BY e.event_date ASC`)
-      .all(req.user!.id) as unknown as EventRow[];
+    const includeDemo = req.query.includeDemo === 'true';
+    const rows = includeDemo
+      ? (db
+          .prepare(
+            `${EVENT_SELECT_BASE}
+             WHERE e.organiser_id = ? OR COALESCE(e.is_demo, 0) = 1
+             ORDER BY e.event_date ASC`,
+          )
+          .all(req.user!.id) as unknown as EventRow[])
+      : (db
+          .prepare(`${EVENT_SELECT_BASE} WHERE e.organiser_id = ? ORDER BY e.event_date ASC`)
+          .all(req.user!.id) as unknown as EventRow[]);
 
     const events = rows.map(mapEventRow);
 
@@ -1811,7 +2193,8 @@ app.get('/api/organiser/analytics', requireAuth, requireRole('organiser'), (req:
           COUNT(*) AS total
          FROM registrations r
          INNER JOIN events e ON e.id = r.event_id
-         WHERE e.organiser_id = ? AND r.status IN ('confirmed', 'waitlisted')
+         WHERE (${includeDemo ? 'e.organiser_id = ? OR COALESCE(e.is_demo, 0) = 1' : 'e.organiser_id = ?'})
+           AND r.status IN ('confirmed', 'waitlisted')
          GROUP BY SUBSTR(r.registered_at, 1, 10)
          ORDER BY reg_date ASC`,
       )
@@ -1861,7 +2244,7 @@ app.get('/api/organiser/events/:id/analytics', requireAuth, requireRole('organis
   try {
     const eventId = req.params.id;
     const row = db
-      .prepare(`${EVENT_SELECT_BASE} WHERE e.id = ? AND e.organiser_id = ?`)
+      .prepare(`${EVENT_SELECT_BASE} WHERE e.id = ? AND (e.organiser_id = ? OR COALESCE(e.is_demo, 0) = 1)`)
       .get(eventId, req.user!.id) as unknown as EventRow | undefined;
 
     if (!row) {

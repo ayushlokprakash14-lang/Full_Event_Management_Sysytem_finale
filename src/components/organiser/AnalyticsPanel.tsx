@@ -17,6 +17,7 @@ import type { EventAnalytics, EventItem, HealthScoreBreakdown, PlatformAnalytics
 interface AnalyticsPanelProps {
   events: EventItem[];
   initialEventId?: string;
+  includeDemo?: boolean;
 }
 
 function HealthScoreCard({ title, health }: { title: string; health: HealthScoreBreakdown }) {
@@ -65,7 +66,7 @@ function HealthScoreCard({ title, health }: { title: string; health: HealthScore
   );
 }
 
-export function AnalyticsPanel({ events, initialEventId = 'all' }: AnalyticsPanelProps) {
+export function AnalyticsPanel({ events, initialEventId = 'all', includeDemo = false }: AnalyticsPanelProps) {
   const [scope, setScope] = useState<string>(initialEventId);
   const [platformData, setPlatformData] = useState<PlatformAnalytics | null>(null);
   const [eventData, setEventData] = useState<EventAnalytics | null>(null);
@@ -76,7 +77,9 @@ export function AnalyticsPanel({ events, initialEventId = 'all' }: AnalyticsPane
     try {
       setError(null);
       if (scope === 'all') {
-        const res = await apiRequest<{ analytics: PlatformAnalytics }>('/api/organiser/analytics');
+        const res = await apiRequest<{ analytics: PlatformAnalytics }>(
+          `/api/organiser/analytics${includeDemo ? '?includeDemo=true' : ''}`,
+        );
         setPlatformData(res.analytics);
         setEventData(null);
       } else {
@@ -88,7 +91,7 @@ export function AnalyticsPanel({ events, initialEventId = 'all' }: AnalyticsPane
     } finally {
       setLoading(false);
     }
-  }, [scope]);
+  }, [scope, includeDemo]);
 
   useEffect(() => {
     setLoading(true);
