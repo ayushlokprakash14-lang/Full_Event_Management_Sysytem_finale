@@ -1,0 +1,214 @@
+import crypto from 'node:crypto';
+import type { NextFunction, Request, Response } from 'express';
+import { db } from './db.ts';
+import type { UserProfile, UserRole } from '../types.ts';
+
+const SESSION_COOKIE_NAME = 'je_session';
+const SESSION_TTL_DAYS = 7;
+
+export interface AuthenticatedRequest extends Request {
+  user?: UserProfile;
+  authMethod?: 'bearer' | 'cookie';
+  sessionToken?: string;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!storedHash || storedHash === '!locked' || !storedHash.includes(':')) {
+    return false;
+  }
+  const [salt, keyHex] = storedHash.split(':');
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function createSession(userId: string): { token: string; expiresAt: string } {
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashToken(token);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+
+  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)').run(
+    tokenHash,
+    userId,
+    expiresAt,
+  );
+
+  return { token, expiresAt };
+}
+
+export function revokeSession(token: string): void {
+  const tokenHash = hashToken(token);
+  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+}
+
+export function setSessionCookie(res: Response, token: string): void {
+  const maxAgeSeconds = SESSION_TTL_DAYS * 24 * 60 * 60;
+  // Emit HttpOnly; Secure; SameSite=None; Partitioned directly so iframe preview persists sessions safely
+  const cookieHeader = `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookieHeader);
+}
+
+export function clearSessionCookie(res: Response): void {
+  const cookieHeader = `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`;
+  res.append('Set-Cookie', cookieHeader);
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function resolveUserFromToken(token: string): UserProfile | null {
+  const tokenHash = hashToken(token);
+  const row = db
+    .prepare(
+      `SELECT p.id, p.email, p.full_name, p.role, p.organization, p.created_at, s.expires_at
+       FROM sessions s
+       INNER JOIN profiles p ON p.id = s.user_id
+       WHERE s.token_hash = ?`,
+    )
+    .get(tokenHash) as
+    | {
+        id: string;
+        email: string;
+        full_name: string;
+        role: UserRole;
+        organization: string | null;
+        created_at: string;
+        expires_at: string;
+      }
+    | undefined;
+
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+
+  return {
+    id: row.id,
+    email: row.email,
+    fullName: row.full_name,
+    role: row.role,
+    organization: row.organization,
+    createdAt: row.created_at,
+  };
+}
+
+function extractAuth(req: Request): { token: string; method: 'bearer' | 'cookie' } | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice('Bearer '.length).trim();
+    if (token) return { token, method: 'bearer' };
+  }
+
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    return { token: cookieToken, method: 'cookie' };
+  }
+
+  return null;
+}
+
+function verifyCsrfForCookieMutation(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  // Custom header check (blocks simple cross-site form/CORS requests)
+  if (req.headers['x-requested-with'] === 'JustEvent') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (origin && host) {
+    try {
+      const parsed = new URL(origin);
+      if (parsed.host === host) return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function optionalAuth(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
+  const extracted = extractAuth(req);
+  if (extracted) {
+    const user = resolveUserFromToken(extracted.token);
+    if (user) {
+      req.user = user;
+      req.authMethod = extracted.method;
+      req.sessionToken = extracted.token;
+    }
+  }
+  next();
+}
+
+export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const extracted = extractAuth(req);
+  if (!extracted) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
+  }
+
+  if (extracted.method === 'cookie' && !verifyCsrfForCookieMutation(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
+    return;
+  }
+
+  const user = resolveUserFromToken(extracted.token);
+  if (!user) {
+    res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+    return;
+  }
+
+  req.user = user;
+  req.authMethod = extracted.method;
+  req.sessionToken = extracted.token;
+  next();
+}
+
+export function requireRole(role: UserRole) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (req.user.role !== role) {
+      res.status(403).json({
+        error:
+          role === 'organiser'
+            ? 'Access denied. Organiser privileges are required for this action.'
+            : 'Access denied. Participant role is required for this action.',
+      });
+      return;
+    }
+    next();
+  };
+}

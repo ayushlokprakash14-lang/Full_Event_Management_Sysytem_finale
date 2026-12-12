@@ -1,0 +1,1963 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import {
+  clearSessionCookie,
+  createSession,
+  hashPassword,
+  optionalAuth,
+  requireAuth,
+  requireRole,
+  revokeSession,
+  setSessionCookie,
+  verifyPassword,
+  type AuthenticatedRequest,
+} from './src/server/auth.ts';
+import {
+  db,
+  generateCertificateCode,
+  generateId,
+  generateQrToken,
+  generateRegistrationCode,
+  runTransaction,
+} from './src/server/db.ts';
+import {
+  notifyOrganiserUpdate,
+  registerOrganiserStream,
+  unregisterOrganiserStream,
+} from './src/server/realtime.ts';
+import { registerExpansionRoutes } from './src/server/expansionRoutes.ts';
+import type {
+  AnnouncementPriority,
+  CheckInResult,
+  EventItem,
+  EventStatus,
+  HealthScoreBreakdown,
+  RegistrationItem,
+  RegistrationStatus,
+  ScheduleItem,
+  UserRole,
+} from './src/types.ts';
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '1mb' }));
+
+// ============================================================================
+// Validation & Domain Helpers
+// ============================================================================
+
+const VALID_CATEGORIES = ['Technology', 'Design', 'Business', 'Workshop', 'Conference', 'Community', 'Music'];
+const VALID_STATUSES: EventStatus[] = ['draft', 'published', 'completed', 'cancelled'];
+const VALID_PRIORITIES: AnnouncementPriority[] = ['info', 'update', 'urgent'];
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function sanitizeImageUrl(url: unknown): string | null {
+  if (typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/src/assets/images/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return trimmed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function computeHealthScore(params: {
+  status: EventStatus;
+  eventDate: string;
+  capacity: number;
+  confirmed: number;
+  waitlisted: number;
+  checkedIn: number;
+  scheduleCount: number;
+}): HealthScoreBreakdown {
+  const { status, eventDate, capacity, confirmed, waitlisted, checkedIn, scheduleCount } = params;
+  const isCompletedOrStarted = status === 'completed' || new Date(eventDate).getTime() <= Date.now();
+  const fillRate = capacity > 0 ? Math.min(100, Math.round((confirmed / capacity) * 100)) : 0;
+
+  if (isCompletedOrStarted) {
+    const attendanceRate = confirmed > 0 ? Math.min(100, Math.round((checkedIn / confirmed) * 100)) : 0;
+    const capacityUtilization = capacity > 0 ? Math.min(100, Math.round((checkedIn / capacity) * 100)) : 0;
+    const score = Math.round(fillRate * 0.35 + attendanceRate * 0.45 + capacityUtilization * 0.2);
+
+    return {
+      score,
+      category: score >= 80 ? 'Excellent' : score >= 60 ? 'Strong' : score >= 35 ? 'Developing' : 'Needs Attention',
+      mode: 'live_or_completed',
+      metrics: [
+        { label: 'Registration Fill', value: fillRate, weight: 35, detail: `${confirmed} / ${capacity} seats filled` },
+        { label: 'Attendance Rate', value: attendanceRate, weight: 45, detail: `${checkedIn} / ${confirmed} confirmed checked in` },
+        { label: 'Venue Utilization', value: capacityUtilization, weight: 20, detail: `${checkedIn} / ${capacity} capacity present` },
+      ],
+    };
+  }
+
+  // Upcoming event: clearly separate from attendance rate since event hasn't happened yet
+  const demandScore = capacity > 0 ? Math.min(100, Math.round(((confirmed + waitlisted) / capacity) * 100)) : 0;
+  const readinessScore = scheduleCount >= 3 ? 100 : scheduleCount === 2 ? 80 : scheduleCount === 1 ? 60 : 30;
+  const score = Math.round(fillRate * 0.55 + demandScore * 0.25 + readinessScore * 0.2);
+
+  return {
+    score,
+    category: score >= 80 ? 'Excellent' : score >= 60 ? 'Strong' : score >= 35 ? 'Developing' : 'Needs Attention',
+    mode: 'upcoming',
+    metrics: [
+      { label: 'Registration Progress', value: fillRate, weight: 55, detail: `${confirmed} / ${capacity} seats confirmed` },
+      { label: 'Total Seat Demand', value: demandScore, weight: 25, detail: `${confirmed + waitlisted} total sign-ups incl. waitlist` },
+      { label: 'Schedule Readiness', value: readinessScore, weight: 20, detail: `${scheduleCount} timeline session${scheduleCount === 1 ? '' : 's'} published` },
+    ],
+  };
+}
+
+interface EventRow {
+  id: string;
+  organiser_id: string;
+  organiser_name: string;
+  organiser_organization: string | null;
+  title: string;
+  description: string;
+  image_url: string | null;
+  venue: string;
+  event_date: string;
+  registration_deadline: string;
+  capacity: number;
+  category: string;
+  status: EventStatus;
+  confirmed_count: number;
+  waitlist_count: number;
+  checked_in_count: number;
+  schedule_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapEventRow(row: EventRow): EventItem {
+  const confirmed = Number(row.confirmed_count || 0);
+  const waitlist = Number(row.waitlist_count || 0);
+  const checkedIn = Number(row.checked_in_count || 0);
+  const scheduleCount = Number(row.schedule_count || 0);
+
+  return {
+    id: row.id,
+    organiserId: row.organiser_id,
+    organiserName: row.organiser_name,
+    organiserOrganization: row.organiser_organization,
+    title: row.title,
+    description: row.description,
+    imageUrl: row.image_url,
+    venue: row.venue,
+    eventDate: row.event_date,
+    registrationDeadline: row.registration_deadline,
+    capacity: row.capacity,
+    category: row.category,
+    status: row.status,
+    confirmedCount: confirmed,
+    waitlistCount: waitlist,
+    checkedInCount: checkedIn,
+    availableSeats: Math.max(0, row.capacity - confirmed),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    healthScore: computeHealthScore({
+      status: row.status,
+      eventDate: row.event_date,
+      capacity: row.capacity,
+      confirmed,
+      waitlisted: waitlist,
+      checkedIn,
+      scheduleCount,
+    }),
+  };
+}
+
+const EVENT_SELECT_BASE = `
+  SELECT
+    e.*,
+    p.full_name AS organiser_name,
+    p.organization AS organiser_organization,
+    (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'confirmed') AS confirmed_count,
+    (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'waitlisted') AS waitlist_count,
+    (SELECT COUNT(*) FROM registrations r WHERE r.event_id = e.id AND r.status = 'confirmed' AND r.checked_in = 1) AS checked_in_count,
+    (SELECT COUNT(*) FROM event_schedule s WHERE s.event_id = e.id) AS schedule_count
+  FROM events e
+  INNER JOIN profiles p ON p.id = e.organiser_id
+`;
+
+function getScheduleForEvent(eventId: string): ScheduleItem[] {
+  const rows = db
+    .prepare(
+      `SELECT id, title, description, start_time, end_time, COALESCE(location, 'Main Hall') AS location, sort_order
+       FROM event_schedule
+       WHERE event_id = ?
+       ORDER BY sort_order ASC, start_time ASC`,
+    )
+    .all(eventId) as {
+    id: string;
+    title: string;
+    description: string;
+    start_time: string;
+    end_time: string;
+    location: string;
+    sort_order: number;
+  }[];
+
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    description: r.description,
+    startTime: r.start_time,
+    endTime: r.end_time,
+    location: r.location,
+    sortOrder: r.sort_order,
+  }));
+}
+
+// ============================================================================
+// Authentication Routes
+// ============================================================================
+
+app.post('/api/auth/register', (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const role: UserRole = req.body?.role === 'organiser' ? 'organiser' : 'participant';
+    const organization =
+      typeof req.body?.organization === 'string' && req.body.organization.trim()
+        ? req.body.organization.trim().slice(0, 120)
+        : null;
+
+    if (!fullName || fullName.length < 2 || fullName.length > 100) {
+      res.status(400).json({ error: 'Please enter your full name (2–100 characters).' });
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      return;
+    }
+
+    const existing = db.prepare('SELECT id FROM profiles WHERE email = ?').get(email);
+    if (existing) {
+      res.status(409).json({ error: 'An account with this email already exists. Try signing in instead.' });
+      return;
+    }
+
+    const id = generateId();
+    const passwordHash = hashPassword(password);
+
+    db.prepare(
+      `INSERT INTO profiles (id, email, password_hash, full_name, role, organization)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(id, email, passwordHash, fullName, role, role === 'organiser' ? organization : null);
+
+    const { token } = createSession(id);
+    setSessionCookie(res, token);
+
+    const profile = db
+      .prepare('SELECT id, email, full_name, role, organization, created_at FROM profiles WHERE id = ?')
+      .get(id) as {
+      id: string;
+      email: string;
+      full_name: string;
+      role: UserRole;
+      organization: string | null;
+      created_at: string;
+    };
+
+    res.status(201).json({
+      token,
+      user: {
+        id: profile.id,
+        email: profile.email,
+        fullName: profile.full_name,
+        role: profile.role,
+        organization: profile.organization,
+        createdAt: profile.created_at,
+      },
+    });
+  } catch (error) {
+    console.error('Register error:', error);
+    res.status(500).json({ error: 'Unable to create account right now. Please try again.' });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    const row = db
+      .prepare('SELECT id, email, password_hash, full_name, role, organization, created_at FROM profiles WHERE email = ?')
+      .get(email) as
+      | {
+          id: string;
+          email: string;
+          password_hash: string;
+          full_name: string;
+          role: UserRole;
+          organization: string | null;
+          created_at: string;
+        }
+      | undefined;
+
+    if (!row || !verifyPassword(password, row.password_hash)) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const { token } = createSession(row.id);
+    setSessionCookie(res, token);
+
+    res.json({
+      token,
+      user: {
+        id: row.id,
+        email: row.email,
+        fullName: row.full_name,
+        role: row.role,
+        organization: row.organization,
+        createdAt: row.created_at,
+      },
+    });
+  } catch (error) {
+    console.error('Login error:', error);
+    res.status(500).json({ error: 'Unable to sign in right now. Please try again.' });
+  }
+});
+
+app.post('/api/auth/logout', optionalAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    if (req.sessionToken) {
+      revokeSession(req.sessionToken);
+    }
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Logout error:', error);
+    res.status(500).json({ error: 'Logout failed.' });
+  }
+});
+
+app.get('/api/auth/me', optionalAuth, (req: AuthenticatedRequest, res) => {
+  if (!req.user) {
+    res.json({ user: null });
+    return;
+  }
+  res.json({ user: req.user, token: req.sessionToken });
+});
+
+// ============================================================================
+// Public Event Discovery Routes
+// ============================================================================
+
+app.get('/api/events/public', optionalAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const category = typeof req.query.category === 'string' ? req.query.category.trim() : '';
+
+    const conditions = [`e.status IN ('published', 'completed')`];
+    const params: string[] = [];
+
+    if (category && category !== 'All') {
+      conditions.push('e.category = ?');
+      params.push(category);
+    }
+    if (search) {
+      conditions.push('(LOWER(e.title) LIKE ? OR LOWER(e.description) LIKE ? OR LOWER(e.venue) LIKE ?)');
+      const like = `%${search}%`;
+      params.push(like, like, like);
+    }
+
+    const rows = db
+      .prepare(`${EVENT_SELECT_BASE} WHERE ${conditions.join(' AND ')} ORDER BY e.event_date ASC`)
+      .all(...params) as unknown as EventRow[];
+
+    const userRegistrations = new Map<string, RegistrationItem>();
+    if (req.user) {
+      const myRows = db
+        .prepare(
+          `SELECT r.*, c.certificate_code
+           FROM registrations r
+           LEFT JOIN certificates c ON c.registration_id = r.id
+           WHERE r.participant_id = ?`,
+        )
+        .all(req.user.id) as {
+        id: string;
+        event_id: string;
+        participant_id: string;
+        registration_code: string;
+        qr_token: string | null;
+        status: RegistrationStatus;
+        waitlist_position: number | null;
+        checked_in: number;
+        checked_in_at: string | null;
+        registered_at: string;
+        certificate_code: string | null;
+      }[];
+
+      for (const r of myRows) {
+        userRegistrations.set(r.event_id, {
+          id: r.id,
+          eventId: r.event_id,
+          participantId: r.participant_id,
+          registrationCode: r.registration_code,
+          qrToken: r.qr_token,
+          status: r.status,
+          waitlistPosition: r.waitlist_position,
+          checkedIn: Boolean(r.checked_in),
+          checkedInAt: r.checked_in_at,
+          registeredAt: r.registered_at,
+          certificateCode: r.certificate_code,
+        });
+      }
+    }
+
+    const events = rows.map((row) => ({
+      ...mapEventRow(row),
+      myRegistration: userRegistrations.get(row.id) ?? null,
+    }));
+
+    res.json({ events });
+  } catch (error) {
+    console.error('Public events error:', error);
+    res.status(500).json({ error: 'Failed to load events.' });
+  }
+});
+
+app.get('/api/events/public/:id', optionalAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const row = db
+      .prepare(`${EVENT_SELECT_BASE} WHERE e.id = ?`)
+      .get(eventId) as unknown as EventRow | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    // Only organiser who owns it can view draft/cancelled events via detail endpoint
+    const isOwner = req.user?.id === row.organiser_id;
+    if (row.status === 'draft' && !isOwner) {
+      res.status(404).json({ error: 'Event not found.' });
+      return;
+    }
+
+    const event = mapEventRow(row);
+    event.schedule = getScheduleForEvent(event.id);
+
+    if (req.user) {
+      const regRow = db
+        .prepare(
+          `SELECT r.*, c.certificate_code
+           FROM registrations r
+           LEFT JOIN certificates c ON c.registration_id = r.id
+           WHERE r.event_id = ? AND r.participant_id = ?`,
+        )
+        .get(event.id, req.user.id) as
+        | {
+            id: string;
+            event_id: string;
+            participant_id: string;
+            registration_code: string;
+            qr_token: string | null;
+            status: RegistrationStatus;
+            waitlist_position: number | null;
+            checked_in: number;
+            checked_in_at: string | null;
+            registered_at: string;
+            certificate_code: string | null;
+          }
+        | undefined;
+
+      if (regRow) {
+        event.myRegistration = {
+          id: regRow.id,
+          eventId: regRow.event_id,
+          participantId: regRow.participant_id,
+          registrationCode: regRow.registration_code,
+          qrToken: regRow.qr_token,
+          status: regRow.status,
+          waitlistPosition: regRow.waitlist_position,
+          checkedIn: Boolean(regRow.checked_in),
+          checkedInAt: regRow.checked_in_at,
+          registeredAt: regRow.registered_at,
+          certificateCode: regRow.certificate_code,
+        };
+      }
+    }
+
+    res.json({ event });
+  } catch (error) {
+    console.error('Event detail error:', error);
+    res.status(500).json({ error: 'Failed to load event details.' });
+  }
+});
+
+// ============================================================================
+// Participant Registration, Waitlist, Announcements & Certificates Routes
+// ============================================================================
+
+app.post('/api/events/:id/register', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const eventId = req.params.id;
+
+    const outcome = runTransaction(() => {
+      const event = db
+        .prepare('SELECT id, organiser_id, title, status, capacity, registration_deadline FROM events WHERE id = ?')
+        .get(eventId) as
+        | {
+            id: string;
+            organiser_id: string;
+            title: string;
+            status: EventStatus;
+            capacity: number;
+            registration_deadline: string;
+          }
+        | undefined;
+
+      if (!event) {
+        return { errorStatus: 404, error: 'Event not found.' } as const;
+      }
+      if (event.status !== 'published') {
+        return { errorStatus: 400, error: 'This event is not currently accepting registrations.' } as const;
+      }
+      if (new Date(event.registration_deadline).getTime() < Date.now()) {
+        return { errorStatus: 400, error: 'The registration deadline for this event has passed.' } as const;
+      }
+
+      const existing = db
+        .prepare('SELECT id, status FROM registrations WHERE event_id = ? AND participant_id = ?')
+        .get(eventId, user.id) as { id: string; status: RegistrationStatus } | undefined;
+
+      if (existing && (existing.status === 'confirmed' || existing.status === 'waitlisted')) {
+        return {
+          errorStatus: 409,
+          error:
+            existing.status === 'confirmed'
+              ? 'You are already registered for this event.'
+              : 'You are already on the waiting list for this event.',
+        } as const;
+      }
+
+      const confirmedCountRow = db
+        .prepare(`SELECT COUNT(*) as count FROM registrations WHERE event_id = ? AND status = 'confirmed'`)
+        .get(eventId) as { count: number };
+
+      const hasSeat = confirmedCountRow.count < event.capacity;
+      const status: RegistrationStatus = hasSeat ? 'confirmed' : 'waitlisted';
+      const qrToken = hasSeat ? generateQrToken() : null;
+
+      let waitlistPosition: number | null = null;
+      if (!hasSeat) {
+        const maxPosRow = db
+          .prepare(`SELECT COALESCE(MAX(waitlist_position), 0) as max_pos FROM registrations WHERE event_id = ? AND status = 'waitlisted'`)
+          .get(eventId) as { max_pos: number };
+        waitlistPosition = maxPosRow.max_pos + 1;
+      }
+
+      let regId: string;
+      if (existing && existing.status === 'cancelled') {
+        regId = existing.id;
+        db.prepare(
+          `UPDATE registrations
+           SET status = ?, qr_token = ?, waitlist_position = ?, checked_in = 0, checked_in_at = NULL,
+               registered_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+           WHERE id = ?`,
+        ).run(status, qrToken, waitlistPosition, regId);
+      } else {
+        regId = generateId();
+        const regCode = generateRegistrationCode();
+        db.prepare(
+          `INSERT INTO registrations (id, event_id, participant_id, registration_code, qr_token, status, waitlist_position)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(regId, eventId, user.id, regCode, qrToken, status, waitlistPosition);
+      }
+
+      const created = db.prepare('SELECT * FROM registrations WHERE id = ?').get(regId) as {
+        id: string;
+        event_id: string;
+        participant_id: string;
+        registration_code: string;
+        qr_token: string | null;
+        status: RegistrationStatus;
+        waitlist_position: number | null;
+        checked_in: number;
+        checked_in_at: string | null;
+        registered_at: string;
+      };
+
+      return {
+        organiserId: event.organiser_id,
+        registration: {
+          id: created.id,
+          eventId: created.event_id,
+          participantId: created.participant_id,
+          registrationCode: created.registration_code,
+          qrToken: created.qr_token,
+          status: created.status,
+          waitlistPosition: created.waitlist_position,
+          checkedIn: Boolean(created.checked_in),
+          checkedInAt: created.checked_in_at,
+          registeredAt: created.registered_at,
+        },
+      } as const;
+    });
+
+    if ('error' in outcome && outcome.error) {
+      res.status(outcome.errorStatus ?? 400).json({ error: outcome.error });
+      return;
+    }
+
+    notifyOrganiserUpdate(outcome.organiserId, { type: 'registration_created', eventId });
+    res.status(201).json({ registration: outcome.registration });
+  } catch (error) {
+    console.error('Register for event error:', error);
+    res.status(500).json({ error: 'Unable to complete registration. Please try again.' });
+  }
+});
+
+app.post('/api/registrations/:id/cancel', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const user = req.user!;
+    const regId = req.params.id;
+
+    const outcome = runTransaction(() => {
+      const reg = db
+        .prepare(
+          `SELECT r.*, e.title AS event_title, e.capacity, e.organiser_id, e.status AS event_status
+           FROM registrations r
+           INNER JOIN events e ON e.id = r.event_id
+           WHERE r.id = ? AND r.participant_id = ?`,
+        )
+        .get(regId, user.id) as
+        | {
+            id: string;
+            event_id: string;
+            status: RegistrationStatus;
+            checked_in: number;
+            event_title: string;
+            capacity: number;
+            organiser_id: string;
+            event_status: EventStatus;
+          }
+        | undefined;
+
+      if (!reg) {
+        return { errorStatus: 404, error: 'Registration not found.' } as const;
+      }
+      if (reg.status === 'cancelled') {
+        return { errorStatus: 400, error: 'Registration is already cancelled.' } as const;
+      }
+      if (reg.checked_in) {
+        return { errorStatus: 400, error: 'Checked-in registrations cannot be cancelled.' } as const;
+      }
+      if (reg.event_status === 'completed') {
+        return { errorStatus: 400, error: 'Completed event registrations cannot be cancelled.' } as const;
+      }
+
+      const wasConfirmed = reg.status === 'confirmed';
+
+      db.prepare(
+        `UPDATE registrations
+         SET status = 'cancelled', qr_token = NULL, waitlist_position = NULL
+         WHERE id = ?`,
+      ).run(reg.id);
+
+      let promotedParticipantId: string | null = null;
+
+      if (wasConfirmed) {
+        // Verify capacity is not exceeded before promoting the next waitlisted participant
+        const confirmedNow = db
+          .prepare(`SELECT COUNT(*) as count FROM registrations WHERE event_id = ? AND status = 'confirmed'`)
+          .get(reg.event_id) as { count: number };
+
+        if (confirmedNow.count < reg.capacity) {
+          const nextInLine = db
+            .prepare(
+              `SELECT id, participant_id
+               FROM registrations
+               WHERE event_id = ? AND status = 'waitlisted'
+               ORDER BY waitlist_position ASC, registered_at ASC
+               LIMIT 1`,
+            )
+            .get(reg.event_id) as { id: string; participant_id: string } | undefined;
+
+          if (nextInLine) {
+            const newQrToken = generateQrToken();
+            db.prepare(
+              `UPDATE registrations
+               SET status = 'confirmed', qr_token = ?, waitlist_position = NULL
+               WHERE id = ?`,
+            ).run(newQrToken, nextInLine.id);
+
+            promotedParticipantId = nextInLine.participant_id;
+
+            db.prepare(
+              `INSERT INTO notifications (id, user_id, event_id, type, title, message)
+               VALUES (?, ?, ?, 'waitlist_promoted', ?, ?)`,
+            ).run(
+              generateId(),
+              nextInLine.participant_id,
+              reg.event_id,
+              `Seat Confirmed: ${reg.event_title}`,
+              `A seat opened up and you have been automatically promoted from the waitlist. Your digital QR entry pass is now ready.`,
+            );
+          }
+        }
+      }
+
+      // Re-sequence remaining waitlisted positions cleanly
+      const remainingWaitlist = db
+        .prepare(
+          `SELECT id FROM registrations
+           WHERE event_id = ? AND status = 'waitlisted'
+           ORDER BY waitlist_position ASC, registered_at ASC`,
+        )
+        .all(reg.event_id) as { id: string }[];
+
+      const updatePos = db.prepare('UPDATE registrations SET waitlist_position = ? WHERE id = ?');
+      remainingWaitlist.forEach((item, index) => {
+        updatePos.run(index + 1, item.id);
+      });
+
+      return {
+        organiserId: reg.organiser_id,
+        eventId: reg.event_id,
+        promoted: Boolean(promotedParticipantId),
+      } as const;
+    });
+
+    if ('error' in outcome && outcome.error) {
+      res.status(outcome.errorStatus ?? 400).json({ error: outcome.error });
+      return;
+    }
+
+    notifyOrganiserUpdate(outcome.organiserId, { type: 'registration_cancelled', eventId: outcome.eventId });
+    res.json({ ok: true, waitlistPromoted: outcome.promoted });
+  } catch (error) {
+    console.error('Cancel registration error:', error);
+    res.status(500).json({ error: 'Unable to cancel registration.' });
+  }
+});
+
+app.get('/api/registrations/mine', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT
+          r.*,
+          e.title AS event_title,
+          e.venue AS event_venue,
+          e.event_date AS event_date,
+          e.registration_deadline AS event_deadline,
+          e.category AS event_category,
+          e.status AS event_status,
+          e.image_url AS event_image_url,
+          e.capacity AS event_capacity,
+          org.full_name AS organiser_name,
+          org.organization AS organiser_organization,
+          (SELECT COUNT(*) FROM registrations r2 WHERE r2.event_id = e.id AND r2.status = 'confirmed') AS event_confirmed_count,
+          c.certificate_code AS certificate_code
+        FROM registrations r
+        INNER JOIN events e ON e.id = r.event_id
+        INNER JOIN profiles org ON org.id = e.organiser_id
+        LEFT JOIN certificates c ON c.registration_id = r.id
+        WHERE r.participant_id = ?
+        ORDER BY r.registered_at DESC`,
+      )
+      .all(req.user!.id) as {
+      id: string;
+      event_id: string;
+      participant_id: string;
+      registration_code: string;
+      qr_token: string | null;
+      status: RegistrationStatus;
+      waitlist_position: number | null;
+      checked_in: number;
+      checked_in_at: string | null;
+      registered_at: string;
+      event_title: string;
+      event_venue: string;
+      event_date: string;
+      event_deadline: string;
+      event_category: string;
+      event_status: EventStatus;
+      event_image_url: string | null;
+      event_capacity: number;
+      organiser_name: string;
+      organiser_organization: string | null;
+      event_confirmed_count: number;
+      certificate_code: string | null;
+    }[];
+
+    const registrations: RegistrationItem[] = rows.map((r) => ({
+      id: r.id,
+      eventId: r.event_id,
+      participantId: r.participant_id,
+      participantName: req.user!.fullName,
+      participantEmail: req.user!.email,
+      registrationCode: r.registration_code,
+      qrToken: r.qr_token,
+      status: r.status,
+      waitlistPosition: r.waitlist_position,
+      checkedIn: Boolean(r.checked_in),
+      checkedInAt: r.checked_in_at,
+      registeredAt: r.registered_at,
+      certificateCode: r.certificate_code,
+      event: {
+        id: r.event_id,
+        title: r.event_title,
+        venue: r.event_venue,
+        eventDate: r.event_date,
+        registrationDeadline: r.event_deadline,
+        category: r.event_category,
+        status: r.event_status,
+        imageUrl: r.event_image_url,
+        organiserName: r.organiser_name,
+        organiserOrganization: r.organiser_organization,
+        capacity: r.event_capacity,
+        confirmedCount: r.event_confirmed_count,
+      },
+    }));
+
+    res.json({ registrations });
+  } catch (error) {
+    console.error('My registrations error:', error);
+    res.status(500).json({ error: 'Failed to load your registrations.' });
+  }
+});
+
+app.get('/api/participant/announcements', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
+         FROM announcements a
+         INNER JOIN events e ON e.id = a.event_id
+         INNER JOIN profiles p ON p.id = a.organiser_id
+         WHERE EXISTS (
+           SELECT 1 FROM registrations r
+           WHERE r.event_id = a.event_id
+             AND r.participant_id = ?
+             AND r.status IN ('confirmed', 'waitlisted')
+         )
+         ORDER BY a.created_at DESC`,
+      )
+      .all(req.user!.id) as {
+      id: string;
+      event_id: string;
+      event_title: string;
+      organiser_id: string;
+      organiser_name: string;
+      title: string;
+      message: string;
+      priority: AnnouncementPriority;
+      created_at: string;
+    }[];
+
+    res.json({
+      announcements: rows.map((a) => ({
+        id: a.id,
+        eventId: a.event_id,
+        eventTitle: a.event_title,
+        organiserId: a.organiser_id,
+        organiserName: a.organiser_name,
+        title: a.title,
+        message: a.message,
+        priority: a.priority,
+        createdAt: a.created_at,
+      })),
+    });
+  } catch (error) {
+    console.error('Participant announcements error:', error);
+    res.status(500).json({ error: 'Failed to load announcements.' });
+  }
+});
+
+app.get('/api/participant/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, user_id, event_id, type, title, message, is_read, created_at
+         FROM notifications
+         WHERE user_id = ?
+         ORDER BY created_at DESC
+         LIMIT 50`,
+      )
+      .all(req.user!.id) as {
+      id: string;
+      user_id: string;
+      event_id: string | null;
+      type: string;
+      title: string;
+      message: string;
+      is_read: number;
+      created_at: string;
+    }[];
+
+    res.json({
+      notifications: rows.map((n) => ({
+        id: n.id,
+        userId: n.user_id,
+        eventId: n.event_id,
+        type: n.type,
+        title: n.title,
+        message: n.message,
+        isRead: Boolean(n.is_read),
+        createdAt: n.created_at,
+      })),
+    });
+  } catch (error) {
+    console.error('Notifications error:', error);
+    res.status(500).json({ error: 'Failed to load notifications.' });
+  }
+});
+
+app.post('/api/participant/notifications/read', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Mark notifications read error:', error);
+    res.status(500).json({ error: 'Failed to update notifications.' });
+  }
+});
+
+app.get('/api/participant/certificates', requireAuth, (req: AuthenticatedRequest, res) => {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT
+          c.id, c.registration_id, c.event_id, c.certificate_code, c.issued_at,
+          COALESCE(c.template, 'classic') AS template,
+          COALESCE(c.status, 'active') AS status,
+          c.revoked_at, c.revoked_reason,
+          e.title AS event_title, e.event_date, e.venue,
+          org.full_name AS organiser_name, org.organization AS organiser_organization,
+          part.full_name AS participant_name
+         FROM certificates c
+         INNER JOIN registrations r ON r.id = c.registration_id
+         INNER JOIN events e ON e.id = c.event_id
+         INNER JOIN profiles org ON org.id = e.organiser_id
+         INNER JOIN profiles part ON part.id = c.participant_id
+         WHERE c.participant_id = ? AND r.checked_in = 1 AND COALESCE(c.status, 'active') = 'active'
+         ORDER BY c.issued_at DESC`,
+      )
+      .all(req.user!.id) as {
+      id: string;
+      registration_id: string;
+      event_id: string;
+      certificate_code: string;
+      issued_at: string;
+      template: 'classic' | 'modern' | 'minimal';
+      status: 'active' | 'revoked';
+      revoked_at: string | null;
+      revoked_reason: string | null;
+      event_title: string;
+      event_date: string;
+      venue: string;
+      organiser_name: string;
+      organiser_organization: string | null;
+      participant_name: string;
+    }[];
+
+    res.json({
+      certificates: rows.map((c) => ({
+        id: c.id,
+        registrationId: c.registration_id,
+        eventId: c.event_id,
+        eventTitle: c.event_title,
+        eventDate: c.event_date,
+        venue: c.venue,
+        participantName: c.participant_name,
+        organiserName: c.organiser_name,
+        organiserOrganization: c.organiser_organization,
+        certificateCode: c.certificate_code,
+        template: c.template,
+        status: c.status,
+        issuedAt: c.issued_at,
+        revokedAt: c.revoked_at,
+        revokedReason: c.revoked_reason,
+      })),
+    });
+  } catch (error) {
+    console.error('Certificates error:', error);
+    res.status(500).json({ error: 'Failed to load certificates.' });
+  }
+});
+
+// ============================================================================
+// Organiser / Admin Routes (Strictly Server-Protected via requireRole('organiser'))
+// ============================================================================
+
+app.get('/api/organiser/stream', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const clientId = generateId();
+  registerOrganiserStream(clientId, req.user!.id, res);
+  res.write(`data: ${JSON.stringify({ type: 'connected' })}\n\n`);
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      clearInterval(heartbeat);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unregisterOrganiserStream(clientId);
+  });
+});
+
+app.get('/api/organiser/events', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const rows = db
+      .prepare(`${EVENT_SELECT_BASE} WHERE e.organiser_id = ? ORDER BY e.created_at DESC`)
+      .all(req.user!.id) as unknown as EventRow[];
+
+    const events = rows.map((row) => ({
+      ...mapEventRow(row),
+      schedule: getScheduleForEvent(row.id),
+    }));
+
+    res.json({ events });
+  } catch (error) {
+    console.error('Organiser events error:', error);
+    res.status(500).json({ error: 'Failed to load your events.' });
+  }
+});
+
+function validateEventPayload(body: Record<string, unknown>) {
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
+  const venue = typeof body.venue === 'string' ? body.venue.trim() : '';
+  const eventDate = typeof body.eventDate === 'string' ? body.eventDate.trim() : '';
+  const registrationDeadline = typeof body.registrationDeadline === 'string' ? body.registrationDeadline.trim() : '';
+  const capacity = Number(body.capacity);
+  const category = typeof body.category === 'string' && VALID_CATEGORIES.includes(body.category) ? body.category : 'Technology';
+  const status: EventStatus =
+    typeof body.status === 'string' && VALID_STATUSES.includes(body.status as EventStatus)
+      ? (body.status as EventStatus)
+      : 'draft';
+  const imageUrl = sanitizeImageUrl(body.imageUrl);
+
+  if (!title || title.length < 3 || title.length > 140) {
+    return { error: 'Event title must be between 3 and 140 characters.' } as const;
+  }
+  if (!description || description.length < 10) {
+    return { error: 'Event description must be at least 10 characters.' } as const;
+  }
+  if (!venue || venue.length < 3) {
+    return { error: 'Please provide a valid venue.' } as const;
+  }
+  if (!eventDate || Number.isNaN(new Date(eventDate).getTime())) {
+    return { error: 'Please provide a valid event date and time.' } as const;
+  }
+  if (!registrationDeadline || Number.isNaN(new Date(registrationDeadline).getTime())) {
+    return { error: 'Please provide a valid registration deadline.' } as const;
+  }
+  if (new Date(registrationDeadline).getTime() > new Date(eventDate).getTime()) {
+    return { error: 'Registration deadline cannot be after the event start date.' } as const;
+  }
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100000) {
+    return { error: 'Capacity must be a whole number between 1 and 100,000.' } as const;
+  }
+
+  const rawSchedule = Array.isArray(body.schedule) ? body.schedule : [];
+  const schedule: ScheduleItem[] = [];
+  for (let i = 0; i < rawSchedule.length; i++) {
+    const item = rawSchedule[i] as Record<string, unknown>;
+    const sTitle = typeof item?.title === 'string' ? item.title.trim() : '';
+    const sDesc = typeof item?.description === 'string' ? item.description.trim() : '';
+    const sStart = typeof item?.startTime === 'string' ? item.startTime.trim() : '';
+    const sEnd = typeof item?.endTime === 'string' ? item.endTime.trim() : '';
+    const sLoc = typeof item?.location === 'string' && item.location.trim() ? item.location.trim() : 'Main Hall';
+    if (sTitle && sStart && sEnd) {
+      schedule.push({
+        title: sTitle.slice(0, 140),
+        description: sDesc.slice(0, 500),
+        startTime: sStart.slice(0, 20),
+        endTime: sEnd.slice(0, 20),
+        location: sLoc.slice(0, 100),
+        sortOrder: i,
+      });
+    }
+  }
+
+  return {
+    data: {
+      title,
+      description,
+      venue,
+      eventDate: new Date(eventDate).toISOString(),
+      registrationDeadline: new Date(registrationDeadline).toISOString(),
+      capacity,
+      category,
+      status,
+      imageUrl,
+      schedule,
+    },
+  } as const;
+}
+
+app.post('/api/organiser/events', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const validated = validateEventPayload(req.body ?? {});
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const { data } = validated;
+    const eventId = generateId();
+
+    runTransaction(() => {
+      db.prepare(
+        `INSERT INTO events (id, organiser_id, title, description, image_url, venue, event_date, registration_deadline, capacity, category, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        eventId,
+        req.user!.id,
+        data.title,
+        data.description,
+        data.imageUrl,
+        data.venue,
+        data.eventDate,
+        data.registrationDeadline,
+        data.capacity,
+        data.category,
+        data.status === 'published' ? 'published' : 'draft',
+      );
+
+      const insertSched = db.prepare(
+        `INSERT INTO event_schedule (id, event_id, title, description, start_time, end_time, location, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      data.schedule.forEach((item, index) => {
+        insertSched.run(
+          generateId(),
+          eventId,
+          item.title,
+          item.description,
+          item.startTime,
+          item.endTime,
+          item.location || 'Main Hall',
+          index,
+        );
+      });
+    });
+
+    const row = db.prepare(`${EVENT_SELECT_BASE} WHERE e.id = ?`).get(eventId) as unknown as EventRow;
+    const event = { ...mapEventRow(row), schedule: getScheduleForEvent(eventId) };
+
+    notifyOrganiserUpdate(req.user!.id, { type: 'event_created', eventId });
+    res.status(201).json({ event });
+  } catch (error) {
+    console.error('Create event error:', error);
+    res.status(500).json({ error: 'Failed to create event.' });
+  }
+});
+
+app.put('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const existing = db
+      .prepare('SELECT id, organiser_id FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string } | undefined;
+
+    if (!existing || existing.organiser_id !== req.user!.id) {
+      res.status(404).json({ error: 'Event not found or access denied.' });
+      return;
+    }
+
+    const validated = validateEventPayload(req.body ?? {});
+    if ('error' in validated) {
+      res.status(400).json({ error: validated.error });
+      return;
+    }
+    const { data } = validated;
+
+    const confirmedRow = db
+      .prepare(`SELECT COUNT(*) as count FROM registrations WHERE event_id = ? AND status = 'confirmed'`)
+      .get(eventId) as { count: number };
+
+    if (data.capacity < confirmedRow.count) {
+      res.status(400).json({
+        error: `Capacity cannot be reduced below current confirmed registrations (${confirmedRow.count}).`,
+      });
+      return;
+    }
+
+    runTransaction(() => {
+      db.prepare(
+        `UPDATE events
+         SET title = ?, description = ?, image_url = ?, venue = ?, event_date = ?,
+             registration_deadline = ?, capacity = ?, category = ?, status = ?,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE id = ?`,
+      ).run(
+        data.title,
+        data.description,
+        data.imageUrl,
+        data.venue,
+        data.eventDate,
+        data.registrationDeadline,
+        data.capacity,
+        data.category,
+        data.status,
+        eventId,
+      );
+
+      db.prepare('DELETE FROM event_schedule WHERE event_id = ?').run(eventId);
+      const insertSched = db.prepare(
+        `INSERT INTO event_schedule (id, event_id, title, description, start_time, end_time, location, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      data.schedule.forEach((item, index) => {
+        insertSched.run(
+          generateId(),
+          eventId,
+          item.title,
+          item.description,
+          item.startTime,
+          item.endTime,
+          item.location || 'Main Hall',
+          index,
+        );
+      });
+
+      // If capacity increased, automatically promote eligible waitlisted participants!
+      const newConfirmed = db
+        .prepare(`SELECT COUNT(*) as count FROM registrations WHERE event_id = ? AND status = 'confirmed'`)
+        .get(eventId) as { count: number };
+      const openSlots = data.capacity - newConfirmed.count;
+      if (openSlots > 0) {
+        const toPromote = db
+          .prepare(
+            `SELECT id, participant_id FROM registrations
+             WHERE event_id = ? AND status = 'waitlisted'
+             ORDER BY waitlist_position ASC, registered_at ASC
+             LIMIT ?`,
+          )
+          .all(eventId, openSlots) as { id: string; participant_id: string }[];
+
+        for (const item of toPromote) {
+          db.prepare(
+            `UPDATE registrations SET status = 'confirmed', qr_token = ?, waitlist_position = NULL WHERE id = ?`,
+          ).run(generateQrToken(), item.id);
+
+          db.prepare(
+            `INSERT INTO notifications (id, user_id, event_id, type, title, message)
+             VALUES (?, ?, ?, 'waitlist_promoted', ?, ?)`,
+          ).run(
+            generateId(),
+            item.participant_id,
+            eventId,
+            `Seat Confirmed: ${data.title}`,
+            `Additional seats were released by the organiser and your registration is now confirmed. Your QR pass is ready.`,
+          );
+        }
+
+        const remaining = db
+          .prepare(
+            `SELECT id FROM registrations WHERE event_id = ? AND status = 'waitlisted' ORDER BY waitlist_position ASC, registered_at ASC`,
+          )
+          .all(eventId) as { id: string }[];
+        const updatePos = db.prepare('UPDATE registrations SET waitlist_position = ? WHERE id = ?');
+        remaining.forEach((r, idx) => updatePos.run(idx + 1, r.id));
+      }
+    });
+
+    const row = db.prepare(`${EVENT_SELECT_BASE} WHERE e.id = ?`).get(eventId) as unknown as EventRow;
+    const event = { ...mapEventRow(row), schedule: getScheduleForEvent(eventId) };
+
+    notifyOrganiserUpdate(req.user!.id, { type: 'event_updated', eventId });
+    res.json({ event });
+  } catch (error) {
+    console.error('Update event error:', error);
+    res.status(500).json({ error: 'Failed to update event.' });
+  }
+});
+
+app.patch('/api/organiser/events/:id/status', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const nextStatus = req.body?.status as EventStatus;
+
+    if (!VALID_STATUSES.includes(nextStatus)) {
+      res.status(400).json({ error: 'Invalid event status.' });
+      return;
+    }
+
+    const existing = db
+      .prepare('SELECT id, organiser_id, title, status FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string; status: EventStatus } | undefined;
+
+    if (!existing || existing.organiser_id !== req.user!.id) {
+      res.status(404).json({ error: 'Event not found or access denied.' });
+      return;
+    }
+
+    runTransaction(() => {
+      db.prepare(
+        `UPDATE events SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+      ).run(nextStatus, eventId);
+
+      if (nextStatus === 'cancelled' && existing.status !== 'cancelled') {
+        const activeRegs = db
+          .prepare(`SELECT participant_id FROM registrations WHERE event_id = ? AND status IN ('confirmed', 'waitlisted')`)
+          .all(eventId) as { participant_id: string }[];
+
+        const insertNotif = db.prepare(
+          `INSERT INTO notifications (id, user_id, event_id, type, title, message)
+           VALUES (?, ?, ?, 'event_cancelled', ?, ?)`,
+        );
+        for (const r of activeRegs) {
+          insertNotif.run(
+            generateId(),
+            r.participant_id,
+            eventId,
+            `Event Cancelled: ${existing.title}`,
+            `The organiser has marked "${existing.title}" as cancelled. Check your announcements feed for details.`,
+          );
+        }
+      }
+    });
+
+    const row = db.prepare(`${EVENT_SELECT_BASE} WHERE e.id = ?`).get(eventId) as unknown as EventRow;
+    notifyOrganiserUpdate(req.user!.id, { type: 'event_status_changed', eventId, status: nextStatus });
+    res.json({ event: { ...mapEventRow(row), schedule: getScheduleForEvent(eventId) } });
+  } catch (error) {
+    console.error('Update status error:', error);
+    res.status(500).json({ error: 'Failed to update event status.' });
+  }
+});
+
+app.delete('/api/organiser/events/:id', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const existing = db
+      .prepare('SELECT id, organiser_id, status FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; status: EventStatus } | undefined;
+
+    if (!existing || existing.organiser_id !== req.user!.id) {
+      res.status(404).json({ error: 'Event not found or access denied.' });
+      return;
+    }
+    if (existing.status !== 'draft') {
+      res.status(400).json({ error: 'Only unpublished draft events can be deleted. Cancel published events instead.' });
+      return;
+    }
+
+    db.prepare('DELETE FROM events WHERE id = ?').run(eventId);
+    notifyOrganiserUpdate(req.user!.id, { type: 'event_deleted', eventId });
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Delete event error:', error);
+    res.status(500).json({ error: 'Failed to delete draft event.' });
+  }
+});
+
+app.get('/api/organiser/events/:id/registrations', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const event = db
+      .prepare('SELECT id, organiser_id, title FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string } | undefined;
+
+    if (!event || event.organiser_id !== req.user!.id) {
+      res.status(404).json({ error: 'Event not found or access denied.' });
+      return;
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT
+          r.*,
+          p.full_name AS participant_name,
+          p.email AS participant_email,
+          c.certificate_code
+         FROM registrations r
+         INNER JOIN profiles p ON p.id = r.participant_id
+         LEFT JOIN certificates c ON c.registration_id = r.id
+         WHERE r.event_id = ?
+         ORDER BY
+           CASE r.status WHEN 'confirmed' THEN 0 WHEN 'waitlisted' THEN 1 ELSE 2 END,
+           r.waitlist_position ASC,
+           r.registered_at DESC`,
+      )
+      .all(eventId) as {
+      id: string;
+      event_id: string;
+      participant_id: string;
+      participant_name: string;
+      participant_email: string;
+      registration_code: string;
+      qr_token: string | null;
+      status: RegistrationStatus;
+      waitlist_position: number | null;
+      checked_in: number;
+      checked_in_at: string | null;
+      registered_at: string;
+      certificate_code: string | null;
+    }[];
+
+    res.json({
+      registrations: rows.map((r) => ({
+        id: r.id,
+        eventId: r.event_id,
+        participantId: r.participant_id,
+        participantName: r.participant_name,
+        participantEmail: r.participant_email,
+        registrationCode: r.registration_code,
+        qrToken: r.qr_token,
+        status: r.status,
+        waitlistPosition: r.waitlist_position,
+        checkedIn: Boolean(r.checked_in),
+        checkedInAt: r.checked_in_at,
+        registeredAt: r.registered_at,
+        certificateCode: r.certificate_code,
+      })),
+    });
+  } catch (error) {
+    console.error('Organiser registrations error:', error);
+    res.status(500).json({ error: 'Failed to load registrations.' });
+  }
+});
+
+// ============================================================================
+// Secure QR Validation & Check-In Endpoint (Server-Authoritative)
+// ============================================================================
+
+app.post('/api/organiser/events/:id/checkin', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const rawQr = typeof req.body?.qrToken === 'string' ? req.body.qrToken.trim() : '';
+    const manualQuery = typeof req.body?.lookup === 'string' ? req.body.lookup.trim() : '';
+
+    if (!rawQr && !manualQuery) {
+      res.status(400).json({ error: 'Please scan a QR pass or enter a registration code / attendee email.' });
+      return;
+    }
+
+    const event = db
+      .prepare('SELECT id, organiser_id, title, status FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string; status: EventStatus } | undefined;
+
+    if (!event || event.organiser_id !== req.user!.id) {
+      res.status(404).json({ error: 'Event not found or access denied.' });
+      return;
+    }
+
+    // Parse QR payload safely if JSON-encoded, otherwise treat as direct token string
+    let extractedToken = rawQr;
+    if (rawQr.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawQr) as Record<string, unknown>;
+        if (typeof parsed.qrToken === 'string') extractedToken = parsed.qrToken.trim();
+        else if (typeof parsed.token === 'string') extractedToken = parsed.token.trim();
+      } catch {
+        // Keep raw string
+      }
+    }
+
+    const result: CheckInResult = runTransaction(() => {
+      type LookupRow = {
+        id: string;
+        event_id: string;
+        participant_id: string;
+        registration_code: string;
+        qr_token: string | null;
+        status: RegistrationStatus;
+        checked_in: number;
+        checked_in_at: string | null;
+        participant_name: string;
+        participant_email: string;
+        event_title: string;
+      };
+
+      let reg: LookupRow | undefined;
+
+      if (extractedToken) {
+        // Look up across all events by qr_token OR registration_code so we can explicitly report WRONG_EVENT
+        reg = db
+          .prepare(
+            `SELECT r.*, p.full_name AS participant_name, p.email AS participant_email, e.title AS event_title
+             FROM registrations r
+             INNER JOIN profiles p ON p.id = r.participant_id
+             INNER JOIN events e ON e.id = r.event_id
+             WHERE r.qr_token = ? OR UPPER(r.registration_code) = UPPER(?)`,
+          )
+          .get(extractedToken, extractedToken) as LookupRow | undefined;
+      } else {
+        // Manual fallback scoped to this event (by registration code or participant email)
+        reg = db
+          .prepare(
+            `SELECT r.*, p.full_name AS participant_name, p.email AS participant_email, e.title AS event_title
+             FROM registrations r
+             INNER JOIN profiles p ON p.id = r.participant_id
+             INNER JOIN events e ON e.id = r.event_id
+             WHERE r.event_id = ?
+               AND (UPPER(r.registration_code) = UPPER(?) OR LOWER(p.email) = LOWER(?) OR r.qr_token = ?)`,
+          )
+          .get(eventId, manualQuery, manualQuery, manualQuery) as LookupRow | undefined;
+      }
+
+      if (!reg) {
+        return {
+          success: false,
+          code: 'NOT_FOUND',
+          message: 'No valid registration found for this pass or lookup query.',
+        };
+      }
+
+      if (reg.event_id !== eventId) {
+        return {
+          success: false,
+          code: 'WRONG_EVENT',
+          message: `Pass belongs to a different event ("${reg.event_title}"), not "${event.title}".`,
+          registration: {
+            id: reg.id,
+            registrationCode: reg.registration_code,
+            participantName: reg.participant_name,
+            participantEmail: reg.participant_email,
+            status: reg.status,
+            checkedIn: Boolean(reg.checked_in),
+            checkedInAt: reg.checked_in_at,
+            eventTitle: reg.event_title,
+          },
+        };
+      }
+
+      if (reg.status !== 'confirmed') {
+        return {
+          success: false,
+          code: 'NOT_CONFIRMED',
+          message:
+            reg.status === 'waitlisted'
+              ? `${reg.participant_name} is currently on the waiting list and does not hold a confirmed seat.`
+              : `This registration (${reg.registration_code}) was cancelled and is no longer valid for entry.`,
+          registration: {
+            id: reg.id,
+            registrationCode: reg.registration_code,
+            participantName: reg.participant_name,
+            participantEmail: reg.participant_email,
+            status: reg.status,
+            checkedIn: Boolean(reg.checked_in),
+            checkedInAt: reg.checked_in_at,
+            eventTitle: reg.event_title,
+          },
+        };
+      }
+
+      if (reg.checked_in) {
+        return {
+          success: false,
+          code: 'ALREADY_CHECKED_IN',
+          message: `Duplicate scan rejected. ${reg.participant_name} already checked in at ${new Date(reg.checked_in_at || '').toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`,
+          registration: {
+            id: reg.id,
+            registrationCode: reg.registration_code,
+            participantName: reg.participant_name,
+            participantEmail: reg.participant_email,
+            status: reg.status,
+            checkedIn: true,
+            checkedInAt: reg.checked_in_at,
+            eventTitle: reg.event_title,
+          },
+        };
+      }
+
+      const checkedInAt = new Date().toISOString();
+      db.prepare('UPDATE registrations SET checked_in = 1, checked_in_at = ? WHERE id = ?').run(checkedInAt, reg.id);
+
+      // Automatically issue participation certificate upon verified organiser check-in
+      db.prepare(
+        `INSERT OR IGNORE INTO certificates (id, registration_id, event_id, participant_id, certificate_code, template, status, issued_by)
+         VALUES (?, ?, ?, ?, ?, 'classic', 'active', ?)`,
+      ).run(generateId(), reg.id, reg.event_id, reg.participant_id, generateCertificateCode(), req.user!.id);
+
+      return {
+        success: true,
+        code: 'CHECKED_IN',
+        message: `Verified entry for ${reg.participant_name} (${reg.registration_code}).`,
+        registration: {
+          id: reg.id,
+          registrationCode: reg.registration_code,
+          participantName: reg.participant_name,
+          participantEmail: reg.participant_email,
+          status: reg.status,
+          checkedIn: true,
+          checkedInAt,
+          eventTitle: reg.event_title,
+        },
+      };
+    });
+
+    if (result.success) {
+      notifyOrganiserUpdate(req.user!.id, {
+        type: 'participant_checked_in',
+        eventId,
+        registration: result.registration,
+      });
+    }
+
+    res.status(result.success ? 200 : 409).json(result);
+  } catch (error) {
+    console.error('QR check-in error:', error);
+    res.status(500).json({ error: 'Check-in verification failed. Please try again.' });
+  }
+});
+
+// ============================================================================
+// Organiser Announcements
+// ============================================================================
+
+app.get('/api/organiser/announcements', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
+         FROM announcements a
+         INNER JOIN events e ON e.id = a.event_id
+         INNER JOIN profiles p ON p.id = a.organiser_id
+         WHERE a.organiser_id = ?
+         ORDER BY a.created_at DESC`,
+      )
+      .all(req.user!.id) as {
+      id: string;
+      event_id: string;
+      event_title: string;
+      organiser_id: string;
+      organiser_name: string;
+      title: string;
+      message: string;
+      priority: AnnouncementPriority;
+      created_at: string;
+    }[];
+
+    res.json({
+      announcements: rows.map((a) => ({
+        id: a.id,
+        eventId: a.event_id,
+        eventTitle: a.event_title,
+        organiserId: a.organiser_id,
+        organiserName: a.organiser_name,
+        title: a.title,
+        message: a.message,
+        priority: a.priority,
+        createdAt: a.created_at,
+      })),
+    });
+  } catch (error) {
+    console.error('Organiser announcements error:', error);
+    res.status(500).json({ error: 'Failed to load announcements.' });
+  }
+});
+
+app.post('/api/organiser/events/:id/announcements', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    const priority: AnnouncementPriority = VALID_PRIORITIES.includes(req.body?.priority)
+      ? req.body.priority
+      : 'info';
+
+    if (!title || title.length < 3 || title.length > 140) {
+      res.status(400).json({ error: 'Announcement title must be 3–140 characters.' });
+      return;
+    }
+    if (!message || message.length < 5 || message.length > 2000) {
+      res.status(400).json({ error: 'Announcement message must be 5–2000 characters.' });
+      return;
+    }
+
+    const event = db
+      .prepare('SELECT id, organiser_id, title FROM events WHERE id = ?')
+      .get(eventId) as { id: string; organiser_id: string; title: string } | undefined;
+
+    if (!event || event.organiser_id !== req.user!.id) {
+      res.status(404).json({ error: 'Event not found or access denied.' });
+      return;
+    }
+
+    const annId = generateId();
+    runTransaction(() => {
+      db.prepare(
+        `INSERT INTO announcements (id, event_id, organiser_id, title, message, priority)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(annId, eventId, req.user!.id, title, message, priority);
+
+      const recipients = db
+        .prepare(`SELECT participant_id FROM registrations WHERE event_id = ? AND status IN ('confirmed', 'waitlisted')`)
+        .all(eventId) as { participant_id: string }[];
+
+      const insertNotif = db.prepare(
+        `INSERT INTO notifications (id, user_id, event_id, type, title, message)
+         VALUES (?, ?, ?, 'announcement', ?, ?)`,
+      );
+      for (const r of recipients) {
+        insertNotif.run(generateId(), r.participant_id, eventId, `${event.title}: ${title}`, message);
+      }
+    });
+
+    const created = db
+      .prepare(
+        `SELECT a.*, e.title AS event_title, p.full_name AS organiser_name
+         FROM announcements a
+         INNER JOIN events e ON e.id = a.event_id
+         INNER JOIN profiles p ON p.id = a.organiser_id
+         WHERE a.id = ?`,
+      )
+      .get(annId) as {
+      id: string;
+      event_id: string;
+      event_title: string;
+      organiser_id: string;
+      organiser_name: string;
+      title: string;
+      message: string;
+      priority: AnnouncementPriority;
+      created_at: string;
+    };
+
+    res.status(201).json({
+      announcement: {
+        id: created.id,
+        eventId: created.event_id,
+        eventTitle: created.event_title,
+        organiserId: created.organiser_id,
+        organiserName: created.organiser_name,
+        title: created.title,
+        message: created.message,
+        priority: created.priority,
+        createdAt: created.created_at,
+      },
+    });
+  } catch (error) {
+    console.error('Publish announcement error:', error);
+    res.status(500).json({ error: 'Failed to publish announcement.' });
+  }
+});
+
+// ============================================================================
+// Live Event Analytics Routes (Real Database Aggregations Only)
+// ============================================================================
+
+app.get('/api/organiser/analytics', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const rows = db
+      .prepare(`${EVENT_SELECT_BASE} WHERE e.organiser_id = ? ORDER BY e.event_date ASC`)
+      .all(req.user!.id) as unknown as EventRow[];
+
+    const events = rows.map(mapEventRow);
+
+    let totalCapacity = 0;
+    let confirmedRegistrations = 0;
+    let waitlistedRegistrations = 0;
+    let checkedInParticipants = 0;
+    let publishedEvents = 0;
+    let draftEvents = 0;
+    let completedEvents = 0;
+
+    for (const ev of events) {
+      if (ev.status !== 'cancelled') {
+        totalCapacity += ev.capacity;
+      }
+      confirmedRegistrations += ev.confirmedCount;
+      waitlistedRegistrations += ev.waitlistCount;
+      checkedInParticipants += ev.checkedInCount;
+      if (ev.status === 'published') publishedEvents++;
+      if (ev.status === 'draft') draftEvents++;
+      if (ev.status === 'completed') completedEvents++;
+    }
+
+    const totalRegistrations = confirmedRegistrations + waitlistedRegistrations;
+    const availableSeats = Math.max(0, totalCapacity - confirmedRegistrations);
+    const attendancePercentage =
+      confirmedRegistrations > 0 ? Math.round((checkedInParticipants / confirmedRegistrations) * 100) : 0;
+
+    const trendRows = db
+      .prepare(
+        `SELECT
+          SUBSTR(r.registered_at, 1, 10) AS reg_date,
+          SUM(CASE WHEN r.status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed,
+          SUM(CASE WHEN r.status = 'waitlisted' THEN 1 ELSE 0 END) AS waitlisted,
+          COUNT(*) AS total
+         FROM registrations r
+         INNER JOIN events e ON e.id = r.event_id
+         WHERE e.organiser_id = ? AND r.status IN ('confirmed', 'waitlisted')
+         GROUP BY SUBSTR(r.registered_at, 1, 10)
+         ORDER BY reg_date ASC`,
+      )
+      .all(req.user!.id) as { reg_date: string; confirmed: number; waitlisted: number; total: number }[];
+
+    res.json({
+      analytics: {
+        totals: {
+          totalEvents: events.length,
+          publishedEvents,
+          draftEvents,
+          completedEvents,
+          totalRegistrations,
+          confirmedRegistrations,
+          waitlistedRegistrations,
+          totalCapacity,
+          availableSeats,
+          checkedInParticipants,
+          attendancePercentage,
+        },
+        registrationTrends: trendRows.map((t) => ({
+          date: t.reg_date,
+          confirmed: Number(t.confirmed),
+          waitlisted: Number(t.waitlisted),
+          total: Number(t.total),
+        })),
+        eventComparison: events.map((ev) => ({
+          eventId: ev.id,
+          title: ev.title,
+          status: ev.status,
+          capacity: ev.capacity,
+          confirmed: ev.confirmedCount,
+          waitlisted: ev.waitlistCount,
+          checkedIn: ev.checkedInCount,
+          attendanceRate: ev.confirmedCount > 0 ? Math.round((ev.checkedInCount / ev.confirmedCount) * 100) : 0,
+          healthScore: ev.healthScore!,
+        })),
+      },
+    });
+  } catch (error) {
+    console.error('Platform analytics error:', error);
+    res.status(500).json({ error: 'Failed to load analytics.' });
+  }
+});
+
+app.get('/api/organiser/events/:id/analytics', requireAuth, requireRole('organiser'), (req: AuthenticatedRequest, res) => {
+  try {
+    const eventId = req.params.id;
+    const row = db
+      .prepare(`${EVENT_SELECT_BASE} WHERE e.id = ? AND e.organiser_id = ?`)
+      .get(eventId, req.user!.id) as unknown as EventRow | undefined;
+
+    if (!row) {
+      res.status(404).json({ error: 'Event not found or access denied.' });
+      return;
+    }
+
+    const event = mapEventRow(row);
+    const cancelledRow = db
+      .prepare(`SELECT COUNT(*) as count FROM registrations WHERE event_id = ? AND status = 'cancelled'`)
+      .get(eventId) as { count: number };
+
+    const trendRows = db
+      .prepare(
+        `SELECT
+          SUBSTR(registered_at, 1, 10) AS reg_date,
+          SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed,
+          SUM(CASE WHEN status = 'waitlisted' THEN 1 ELSE 0 END) AS waitlisted
+         FROM registrations
+         WHERE event_id = ? AND status IN ('confirmed', 'waitlisted')
+         GROUP BY SUBSTR(registered_at, 1, 10)
+         ORDER BY reg_date ASC`,
+      )
+      .all(eventId) as { reg_date: string; confirmed: number; waitlisted: number }[];
+
+    const checkInRows = db
+      .prepare(
+        `SELECT SUBSTR(checked_in_at, 12, 2) || ':00' AS hour_bucket, COUNT(*) AS count
+         FROM registrations
+         WHERE event_id = ? AND checked_in = 1 AND checked_in_at IS NOT NULL
+         GROUP BY hour_bucket
+         ORDER BY hour_bucket ASC`,
+      )
+      .all(eventId) as { hour_bucket: string; count: number }[];
+
+    res.json({
+      analytics: {
+        event,
+        totals: {
+          capacity: event.capacity,
+          confirmed: event.confirmedCount,
+          waitlisted: event.waitlistCount,
+          cancelled: cancelledRow.count,
+          availableSeats: event.availableSeats,
+          checkedIn: event.checkedInCount,
+          attendancePercentage:
+            event.confirmedCount > 0 ? Math.round((event.checkedInCount / event.confirmedCount) * 100) : 0,
+        },
+        registrationTrends: trendRows.map((t) => ({
+          date: t.reg_date,
+          confirmed: Number(t.confirmed),
+          waitlisted: Number(t.waitlisted),
+        })),
+        checkInTimeline: checkInRows.map((c) => ({
+          hour: c.hour_bucket,
+          count: Number(c.count),
+        })),
+        healthScore: event.healthScore!,
+      },
+    });
+  } catch (error) {
+    console.error('Event analytics error:', error);
+    res.status(500).json({ error: 'Failed to load event analytics.' });
+  }
+});
+
+// Mount Expansion Module Routes (No-show Prediction, Networking, Feedback/Impact,
+// Personalised Agenda, Lost & Found, Budget Tracker, Certificate Verification/Issuance)
+registerExpansionRoutes(app);
+
+// ============================================================================
+// Vite Dev Middleware / Production Static Hosting on Port 3000
+// ============================================================================
+
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'));
+
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT || 3000);
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`JustEvent server running on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer();

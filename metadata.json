@@ -1,0 +1,10 @@
+{
+  "name": "JustEvent",
+  "description": "Every Event. One Platform. Unified full-stack event management platform with smart QR entry passes, automated waitlists, and live attendance analytics.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
